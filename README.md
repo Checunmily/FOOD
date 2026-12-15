@@ -1,27 +1,20 @@
-# Find ONT Open Data
+# FOOD: Find ONT Open Data
 
-A collection of scripts for retrieving ONT whole-genome sequencing data from public databases for what we interested in.
-
-## Overview
-
-This repository contains practical scripts and workflows used to query, identify, and download Oxford Nanopore Technologies (ONT) whole-genome sequencing data from various public genomic databases. These scripts may help for efficiently access animal genomic data relevant to our interests.
-
-## Purpose
-
-The primary goal is to provide simple, reusable scripts that:
-- Search public sequence databases (SRA, ENA, etc.) for ONT WGS data
-- Filter results based on basic criteria relevant to our projects
-- Download datasets(not sequences) and associated metadata
-- Organize retrieved data in a consistent structure
+A reproducible collection of scripts and standardized workflows for discovering, filtering, quality-controlling, and selecting publicly available Oxford Nanopore Technologies (ONT) whole-genome sequencing (WGS) datasets across public repositories.
 
 ## Repository Structure
+
 ```plaintext
 ./
-├── genomeark/     # Scripts for querying and downloading from GenomeArk
-├── GSA/           # Scripts for working with Genome Sequence Archive (GSA)
-├── org.one/       # Scripts for org.one project
-├── QC/            # Quality control using LongBow
-├── SRA/           # Scripts for NCBI Sequence Read Archive access
+├── SRA/           # Standardized NCBI SRA ONT WGS collection, ref QC & pre-screening pipeline (food_sra)
+├── GSA/           # Helper scripts for Genome Sequence Archive (GSA)
+├── genomeark/     # Helper scripts for GenomeArk
+├── org.one/       # Helper scripts for org.one
+├── QC/            # Downstream signal/read quality control (LongBow)
+├── table/         # Table utilities
 └── README.md      # This documentation file
 ```
 
+## Core SRA Workflow
+
+See [SRA/README.md](SRA/README.md) for the standardized 6-stage SRA pipeline (`prepare` → `fetch` → `filter` → `aggregate` → `ref_select` → `select_candidates`), deterministic pre-screening rules, YAML configuration schema (`SRA/config/default.yaml` & `SRA/config/atlas_expansion_example.yaml`), SLURM template, and unit tests. Downstream BioProject literature curation and de novo reference assembly rescue are kept outside `FOOD`.

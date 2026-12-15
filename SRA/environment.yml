@@ -90,6 +90,7 @@ dependencies:
   - ncurses=6.5
   - nest-asyncio=1.6.0
   - numpy=2.2.3
+  - openpyxl>=3.1.0
   - openssl=3.5.2
   - packaging=24.2
   - pandas=2.2.3

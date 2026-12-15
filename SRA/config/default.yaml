@@ -1,0 +1,127 @@
+# Default configuration for FOOD SRA collection & QC pipeline (publication reproducibility)
+paths:
+  output_dir: "./food_sra_output"
+  ref_dir: "./ref_snapshot"
+  taxonkit_db: "~/.taxonkit"
+  exclude_biosamples_file: null
+  existing_refs_file: null
+
+fetch:
+  # full_chunked | incremental_merge | local_only
+  mode: "full_chunked"
+  query: "Oxford Nanopore [Platform] NOT rna data [Filter] NOT coronavirus [Organism] NOT metagenome [Organism]"
+  start_date: "2014/01/01"
+  end_date: "3000/12/31"
+  chunk_days: 180
+  historical_runinfo_files: []
+  retries: 3
+  retry_backoff_sec: 5.0
+  timeout_sec: 600
+  max_records_per_chunk: 4000
+  epost_batch_size: 2500
+
+filter:
+  target_taxon: "Vertebrata"
+  min_bases: 1
+  public_only: true
+  min_avg_read_len: 500
+  library_strategies:
+    - "WGS"
+  library_selections:
+    - "random"
+    - "unspecified"
+    - "other"
+    - "size fractionation"
+  library_sources:
+    - "GENOMIC"
+  exclude_disease: true
+  exclude_tumor: true
+  exclude_taxids: []
+  # Known human pangenome / 1KG / HPRC / HGSVC / GIAB / reference cell-line & cancer panel BioProjects
+  exclude_bioprojects:
+    # Human pangenome / 1000G / HGSVC / GIAB / Coriell LCL consortia
+    - "PRJEB112147"
+    - "PRJEB89727"
+    - "PRJNA701308"
+    - "PRJEB79122"
+    - "PRJEB114757"
+    - "PRJEB75216"
+    - "PRJNA731524"
+    - "PRJEB37264"
+    - "PRJEB58376"
+    - "PRJEB77558"
+    - "PRJNA1459655"
+    - "PRJEB86317"
+    - "PRJDB18487"
+    - "PRJEB75739"
+    - "PRJNA1193572"
+    - "PRJNA1117929"
+    - "PRJNA1445941"
+    - "PRJNA1240630"
+    - "PRJNA1191200"
+    - "PRJNA200694"
+    - "PRJEB26791"
+    - "PRJEB89940"
+    - "PRJNA678534"
+    - "PRJEB87691"
+    - "PRJDB8380"
+    # Known cell-line / organoid / engineered human cell BioProjects
+    - "PRJNA772772"
+    - "PRJNA1101436"
+    - "PRJNA1086849"
+    - "PRJNA978372"
+    - "PRJNA1216989"
+    - "PRJDB42790"
+    - "PRJNA1251319"
+    - "PRJNA946262"
+    - "PRJEB88944"
+    - "PRJEB27698"
+    - "PRJEB44816"
+    - "PRJEB109734"
+
+aggregate:
+  batch_size: 120
+  rate_limit_sec: 0.38
+  max_retries: 4
+  timeout_sec: 30
+  use_cache: true
+
+ref_select:
+  min_genome_size: 1000000
+  min_n90: 1000000
+  max_ftp_candidates_per_taxid: 20
+  max_ftp_candidates_per_genus: 15
+  ftp_workers: 8
+  ftp_timeout_sec: 12
+  ftp_retries: 2
+  reuse_existing: true
+  allow_congener_fallback: true
+  verify_reuse_via_ftp_if_missing: true
+
+candidates:
+  min_depth: 20.0
+  priority_min_depth: 10.0
+  priority_orders: []
+  min_avg_read_len: 500
+  exclude_biosample_disease: true
+  exclude_cell_lines: true
+  exclude_germline_gametes: true
+  exclude_inbred_strains: true
+  inbred_strain_patterns:
+    - '\bC57BL/6[A-Za-z0-9-]*\b'
+    - '\bC57/Bl6[A-Za-z0-9-]*\b'
+    - '\bBALB/c[A-Za-z0-9-]*\b'
+    - '\b129/Sv[A-Za-z0-9-]*\b'
+    - '\b129/Ola\b'
+    - '\b129[SP]\d+\b'
+    - '\bFVB/N[A-Za-z0-9-]*\b'
+    - '\bDBA/2[A-Za-z0-9-]*\b'
+    - '\bC3H/[A-Za-z0-9-]+\b'
+    - '\bNOD-scid\b'
+    - '\bNSG\b'
+    - '\bA/J\b'
+    - '\bE14Tg2a\b'
+    - '\bWistar\b'
+    - '\bSprague[\s-]?Dawley\b'
+    - '\bF344\b'
+    - '\bFischer\s*344\b'
