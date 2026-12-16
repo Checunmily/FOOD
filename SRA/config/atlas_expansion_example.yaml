@@ -1,10 +1,10 @@
 # Example Incremental Atlas Vertebrata Expansion Configuration (portable paths)
 paths:
-  output_dir: "./output/atlas_expansion"
-  ref_dir: "./ref_snapshot"
+  output_dir: "../food_sra_output/atlas_expansion"
+  ref_dir: "../ref_snapshot"
   taxonkit_db: "~/.taxonkit"
-  exclude_biosamples_file: "./inputs/exclude_biosamples.tsv"
-  existing_refs_file: "./inputs/existing_refs.tsv"
+  exclude_biosamples_file: "../inputs/exclude_biosamples.tsv"
+  existing_refs_file: "../inputs/existing_refs.tsv"
 
 fetch:
   mode: "incremental_merge"
@@ -13,7 +13,7 @@ fetch:
   end_date: "3000/12/31"
   chunk_days: 21
   historical_runinfo_files:
-    - "./inputs/historical_sra_runinfo.txt"
+    - "../inputs/historical_sra_runinfo.txt"
   retries: 4
   retry_backoff_sec: 5.0
   timeout_sec: 600
@@ -83,6 +83,7 @@ aggregate:
   max_retries: 4
   timeout_sec: 30
   use_cache: true
+  dedup_identical_runs: true
 
 ref_select:
   min_genome_size: 1000000
@@ -95,6 +96,7 @@ ref_select:
   reuse_existing: true
   allow_congener_fallback: true
   verify_reuse_via_ftp_if_missing: true
+  allow_custom_pinned_refs: false
 
 candidates:
   min_depth: 20.0
@@ -119,7 +121,5 @@ candidates:
     - '\bNSG\b'
     - '\bA/J\b'
     - '\bE14Tg2a\b'
-    - '\bWistar\b'
-    - '\bSprague[\s-]?Dawley\b'
     - '\bF344\b'
     - '\bFischer\s*344\b'

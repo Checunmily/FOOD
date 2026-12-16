@@ -101,8 +101,13 @@ class FunnelRecord:
     note: str = ""
 
     def validate(self) -> None:
+        if self.input_count < 0 or self.kept_count < 0 or self.dropped_count < 0:
+            raise ValueError(
+                f"Negative count in funnel {self.stage}/{self.step} ({self.unit}): "
+                f"input={self.input_count}, kept={self.kept_count}, dropped={self.dropped_count}"
+            )
         if self.input_count != self.kept_count + self.dropped_count:
-            raise AssertionError(
+            raise ValueError(
                 f"Funnel conservation failed at {self.stage}/{self.step} ({self.unit}): "
                 f"input={self.input_count} != kept={self.kept_count} + dropped={self.dropped_count}"
             )
@@ -149,11 +154,71 @@ class FunnelTracker:
         return rec
 
     def save(self) -> Path:
+        for rec in self.records:
+            rec.validate()
         self.funnel_tsv.parent.mkdir(parents=True, exist_ok=True)
         with open(self.funnel_json, "w", encoding="utf-8") as fh:
             json.dump([asdict(r) for r in self.records], fh, ensure_ascii=False, indent=2)
         df = pd.DataFrame([asdict(r) for r in self.records])
         return atomic_write_tsv(df, self.funnel_tsv)
+
+
+def file_sig(path: str | Path) -> dict[str, Any]:
+    """Return lightweight mtime+size signature for freshness checking."""
+    p = Path(path)
+    if not p.exists():
+        return {"path": str(p), "exists": False}
+    st = p.stat()
+    return {"path": str(p.resolve()), "exists": True, "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns)}
+
+
+def write_stage_manifest(
+    out_dir: str | Path,
+    stage: str,
+    fingerprint: str,
+    inputs: list[str | Path],
+    outputs: list[str | Path],
+) -> Path:
+    manifest_dir = Path(out_dir) / "cache" / "manifests"
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    mpath = manifest_dir / f"{stage}.json"
+    payload = {
+        "stage": stage,
+        "fingerprint": fingerprint,
+        "inputs": [file_sig(p) for p in inputs],
+        "outputs": [file_sig(p) for p in outputs],
+    }
+    tmp = mpath.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, sort_keys=True, indent=2), encoding="utf-8")
+    tmp.replace(mpath)
+    return mpath
+
+
+def is_stage_fresh(
+    out_dir: str | Path,
+    stage: str,
+    fingerprint: str,
+    inputs: list[str | Path],
+    outputs: list[str | Path],
+) -> bool:
+    """True only when manifest matches current config fingerprint, inputs, and all outputs."""
+    mpath = Path(out_dir) / "cache" / "manifests" / f"{stage}.json"
+    if not mpath.exists():
+        return False
+    for out_p in outputs:
+        if not Path(out_p).exists():
+            return False
+    try:
+        data = json.loads(mpath.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if data.get("fingerprint") != fingerprint:
+        return False
+    if data.get("inputs") != [file_sig(p) for p in inputs]:
+        return False
+    if data.get("outputs") != [file_sig(p) for p in outputs]:
+        return False
+    return True
 
 
 def load_exclude_biosamples(path: str | Path | None) -> set[str]:
@@ -211,6 +276,9 @@ def export_atlas_inputs(
     out_refs_tsv: str | Path,
 ) -> tuple[int, int]:
     """Extract deduplicated in-house BioSamples and unique TaxID->Assembly mappings."""
+    if not fpdc_xlsx and not tier_list_xlsx:
+        raise ValueError("export_atlas_inputs requires at least one of --fpdc or --tier-list.")
+
     bs_sources: dict[str, set[str]] = {}
     refs: dict[int, dict[str, Any]] = {}
 
@@ -273,11 +341,13 @@ def export_atlas_inputs(
                             if not refs[tx][k] and cand[k]:
                                 refs[tx][k] = cand[k]
 
-    ex_df = pd.DataFrame(
-        [{"BioSample": bs, "Sources": ",".join(sorted(srcs))} for bs, srcs in sorted(bs_sources.items())]
-    )
+    ex_cols = ["BioSample", "Sources"]
+    ex_rows = [{"BioSample": bs, "Sources": ",".join(sorted(srcs))} for bs, srcs in sorted(bs_sources.items())]
+    ex_df = pd.DataFrame(ex_rows, columns=ex_cols)
     atomic_write_tsv(ex_df, out_exclude_tsv)
 
-    ref_df = pd.DataFrame([refs[tx] for tx in sorted(refs.keys())])
+    ref_cols = ["TaxID", "Assembly", "RefSeq", "Assembly_level", "GenomeSize", "HasGFF", "HasGTF", "SourceTier"]
+    ref_rows = [refs[tx] for tx in sorted(refs.keys())]
+    ref_df = pd.DataFrame(ref_rows, columns=ref_cols)
     atomic_write_tsv(ref_df, out_refs_tsv)
     return len(ex_df), len(ref_df)

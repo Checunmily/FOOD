@@ -9,8 +9,68 @@ import subprocess
 import tempfile
 import pandas as pd
 
-from .config import PipelineConfig
-from .io_utils import FunnelTracker, atomic_write_tsv, is_missing
+from .config import PipelineConfig, config_fingerprint
+from .io_utils import (
+    FunnelTracker,
+    atomic_write_tsv,
+    is_missing,
+    is_stage_fresh,
+    write_stage_manifest,
+)
+
+TAX_COLS = (
+    "Lineage",
+    "Superkingdom",
+    "Phylum",
+    "Class",
+    "Order",
+    "Family",
+    "Genus",
+    "Species",
+)
+
+RUN_BENIGN_DISEASE_VALS = {
+    "",
+    "missing",
+    "not applicable",
+    "not_applicable",
+    "not collected",
+    "not provided",
+    "not determined",
+    "unknown",
+    "na",
+    "n/a",
+    "none",
+    "normal",
+    "healthy",
+    "control",
+    "no",
+    "no evidence",
+    "wt",
+    "wild type",
+    "wild-type",
+    "-",
+}
+
+RUN_NON_TUMOR_VALS = {
+    "",
+    "no",
+    "n",
+    "false",
+    "0",
+    "none",
+    "not applicable",
+    "not_applicable",
+    "na",
+    "n/a",
+    "missing",
+    "unknown",
+    "not collected",
+    "not determined",
+    "-",
+}
+
+_INT_STR_RE = re.compile(r"^\s*(\d+)(?:\.0+)?\s*$")
 
 
 def _unique_bs(df: pd.DataFrame) -> int:
@@ -19,23 +79,26 @@ def _unique_bs(df: pd.DataFrame) -> int:
     return int(df["BioSample"].astype(str).str.strip().nunique())
 
 
+def _parse_strict_positive_int(val: object) -> int | None:
+    if is_missing(val):
+        return None
+    s = str(val).strip()
+    m = _INT_STR_RE.match(s)
+    if not m:
+        return None
+    iv = int(m.group(1))
+    return iv if iv > 0 else None
+
+
 def annotate_taxonomy_with_taxonkit(taxids: list[int], taxonkit_db: str) -> pd.DataFrame:
     """Run taxonkit lineage + reformat on unique positive integer TaxIDs."""
-    cols = [
-        "TaxID",
-        "Lineage",
-        "Superkingdom",
-        "Phylum",
-        "Class",
-        "Order",
-        "Family",
-        "Genus",
-        "Species",
-    ]
+    cols = ["TaxID", *TAX_COLS]
     if not taxids:
         return pd.DataFrame(columns=cols)
 
     unique_ids = sorted({int(t) for t in taxids if int(t) > 0})
+    if not unique_ids:
+        return pd.DataFrame(columns=cols)
     with tempfile.TemporaryDirectory() as tmpdir:
         in_file = Path(tmpdir) / "taxids.txt"
         in_file.write_text("\n".join(map(str, unique_ids)) + "\n", encoding="utf-8")
@@ -87,12 +150,12 @@ def annotate_taxonomy_with_taxonkit(taxids: list[int], taxonkit_db: str) -> pd.D
 
 
 def _lineage_has_taxon(lineage: str, taxon: str) -> bool:
+    """Strictly match exact semicolon-delimited taxonomy node (never substring)."""
     if not lineage or not taxon:
         return False
-    tokens = [tok.strip().lower() for tok in str(lineage).split(";")]
-    if taxon.lower() in tokens:
-        return True
-    return bool(re.search(rf"\b{re.escape(taxon)}\b", str(lineage), flags=re.IGNORECASE))
+    target = taxon.strip().lower()
+    tokens = [tok.strip().lower() for tok in str(lineage).split(";") if tok.strip()]
+    return target in tokens
 
 
 def _record_step(tracker: FunnelTracker, name: str, before: pd.DataFrame, after: pd.DataFrame, note: str = "") -> None:
@@ -105,18 +168,27 @@ def run_filter(cfg: PipelineConfig, overwrite: bool = False) -> Path:
     out_dir = Path(cfg.paths.output_dir)
     in_tsv = out_dir / "01_sra_runinfo_merged.tsv"
     out_tsv = out_dir / "02_sra_runs_filtered.tsv"
-
-    if out_tsv.exists() and not overwrite:
-        logging.info("[Stage 2: filter] Reusing existing %s", out_tsv)
-        return out_tsv
     if not in_tsv.exists():
         raise FileNotFoundError(f"Missing Stage 1 output: {in_tsv}")
+
+    fp = config_fingerprint(cfg, ("paths", "filter"))
+    if not overwrite and is_stage_fresh(out_dir, "filter", fp, [in_tsv], [out_tsv]):
+        logging.info("[Stage 2: filter] Reusing existing verified %s", out_tsv)
+        return out_tsv
 
     tracker = FunnelTracker(out_dir)
     tracker.reset_stage("filter")
 
     df = pd.read_csv(in_tsv, sep="\t", dtype=str, low_memory=False)
-    for num_col in ("bases", "spots", "avgLength", "size_MB", "TaxID"):
+    required_cols = {"Run", "BioSample", "bases", "LibraryStrategy", "LibrarySelection", "LibrarySource", "TaxID"}
+    missing_req = sorted(required_cols - set(df.columns))
+    if missing_req:
+        raise ValueError(f"Missing required columns in {in_tsv}: {missing_req}")
+    if cfg.filter.public_only and "Consent" not in df.columns:
+        raise ValueError("filter.public_only=True requires 'Consent' column in 01_sra_runinfo_merged.tsv")
+
+    raw_taxid_col = df["TaxID"].copy()
+    for num_col in ("bases", "spots", "avgLength", "size_MB"):
         if num_col in df.columns:
             df[num_col] = pd.to_numeric(df[num_col], errors="coerce")
         else:
@@ -129,62 +201,73 @@ def run_filter(cfg: PipelineConfig, overwrite: bool = False) -> Path:
 
     # 1b. Consent == public (exclude dbGaP controlled-access runs)
     if cfg.filter.public_only:
-        if "Consent" in df.columns:
-            consent = df["Consent"].fillna("").str.strip().str.lower()
-            after = df[consent == "public"].copy()
-            _record_step(tracker, "public_only", df, after, "Consent==public")
-            df = after
-        else:
-            _record_step(tracker, "public_only", df, df, "column_missing")
+        consent = df["Consent"].fillna("").str.strip().str.lower()
+        after = df[consent == "public"].copy()
+        _record_step(tracker, "public_only", df, after, "Consent==public")
+        df = after
     else:
         _record_step(tracker, "public_only", df, df, "disabled")
 
-    # 1c. Minimum mean read length (bases / spots, fallback avgLength)
+    # 1c. Exact unrounded minimum mean read length check (bases >= threshold * spots, fallback avgLength)
     if cfg.filter.min_avg_read_len > 0:
+        min_rl = float(cfg.filter.min_avg_read_len)
         spots = df["spots"].fillna(0)
         bases = df["bases"].fillna(0)
         avg_len = df["avgLength"].fillna(0)
-        calc_rl = avg_len.where(spots <= 0, bases / spots.where(spots > 0, 1))
-        after = df[calc_rl >= float(cfg.filter.min_avg_read_len)].copy()
-        _record_step(tracker, "min_avg_read_len", df, after, f"rl>={cfg.filter.min_avg_read_len}")
+        has_spots = spots > 0
+        ok_rl = ((bases >= min_rl * spots) & has_spots) | ((avg_len >= min_rl) & (~has_spots))
+        after = df[ok_rl].copy()
+        _record_step(tracker, "min_avg_read_len", df, after, f"rl>={min_rl}")
         df = after
     else:
         _record_step(tracker, "min_avg_read_len", df, df, "disabled")
 
     # 2. LibraryStrategy
     strats = {s.upper() for s in cfg.filter.library_strategies}
-    after = df[df.get("LibraryStrategy", "").fillna("").str.strip().str.upper().isin(strats)].copy()
+    after = df[df["LibraryStrategy"].fillna("").str.strip().str.upper().isin(strats)].copy()
     _record_step(tracker, "library_strategy", df, after, f"in={sorted(strats)}")
     df = after
 
     # 3. LibrarySelection
     sels = {s.lower() for s in cfg.filter.library_selections}
-    after = df[df.get("LibrarySelection", "").fillna("").str.strip().str.lower().isin(sels)].copy()
+    after = df[df["LibrarySelection"].fillna("").str.strip().str.lower().isin(sels)].copy()
     _record_step(tracker, "library_selection", df, after, f"in={sorted(sels)}")
     df = after
 
     # 4. LibrarySource
     srcs = {s.upper() for s in cfg.filter.library_sources}
-    after = df[df.get("LibrarySource", "").fillna("").str.strip().str.upper().isin(srcs)].copy()
+    after = df[df["LibrarySource"].fillna("").str.strip().str.upper().isin(srcs)].copy()
     _record_step(tracker, "library_source", df, after, f"in={sorted(srcs)}")
     df = after
 
-    # 5. Optional YAML-controlled filters
-    if cfg.filter.exclude_disease and "Disease" in df.columns:
-        after = df[df["Disease"].map(is_missing)].copy()
-        _record_step(tracker, "exclude_disease", df, after, "enabled=true")
-        df = after
+    # 5. Deterministic Run-level disease / tumor / taxid / bioproject filters
+    if cfg.filter.exclude_disease:
+        if "Disease" in df.columns:
+            dis_norm = df["Disease"].fillna("").str.strip().str.lower()
+            is_non_dis = df["Disease"].map(is_missing) | dis_norm.isin(RUN_BENIGN_DISEASE_VALS)
+            after = df[is_non_dis].copy()
+            _record_step(tracker, "exclude_disease", df, after, "enabled=true")
+            df = after
+        else:
+            _record_step(tracker, "exclude_disease", df, df, "column_missing")
     else:
         _record_step(tracker, "exclude_disease", df, df, "disabled")
 
-    if cfg.filter.exclude_tumor and "Tumor" in df.columns:
-        tum = df["Tumor"].fillna("").str.strip().str.lower()
-        is_non_tum = df["Tumor"].map(is_missing) | tum.isin({"", "no", "false", "0", "none"})
-        after = df[is_non_tum].copy()
-        _record_step(tracker, "exclude_tumor", df, after, "enabled=true")
-        df = after
+    if cfg.filter.exclude_tumor:
+        if "Tumor" in df.columns:
+            tum = df["Tumor"].fillna("").str.strip().str.lower()
+            is_non_tum = df["Tumor"].map(is_missing) | tum.isin(RUN_NON_TUMOR_VALS)
+            after = df[is_non_tum].copy()
+            _record_step(tracker, "exclude_tumor", df, after, "enabled=true")
+            df = after
+        else:
+            _record_step(tracker, "exclude_tumor", df, df, "column_missing")
     else:
         _record_step(tracker, "exclude_tumor", df, df, "disabled")
+
+    # Parse strict positive integer TaxIDs prior to taxid exclusion
+    parsed_taxid = raw_taxid_col.loc[df.index].map(_parse_strict_positive_int)
+    df["TaxID"] = parsed_taxid
 
     if cfg.filter.exclude_taxids:
         ex_tx = {int(t) for t in cfg.filter.exclude_taxids}
@@ -194,35 +277,40 @@ def run_filter(cfg: PipelineConfig, overwrite: bool = False) -> Path:
     else:
         _record_step(tracker, "exclude_taxids", df, df, "disabled")
 
-    if cfg.filter.exclude_bioprojects and "BioProject" in df.columns:
-        ex_bp = {b.strip() for b in cfg.filter.exclude_bioprojects if str(b).strip()}
-        has_excl_bp = df["BioProject"].fillna("").apply(
-            lambda val: any(p.strip() in ex_bp for p in str(val).split("/") if p.strip())
-        )
-        after = df[~has_excl_bp].copy()
-        _record_step(tracker, "exclude_bioprojects", df, after, f"n={len(ex_bp)}")
-        df = after
+    if cfg.filter.exclude_bioprojects:
+        if "BioProject" in df.columns:
+            ex_bp = {b.strip().upper() for b in cfg.filter.exclude_bioprojects if str(b).strip()}
+            has_excl_bp = df["BioProject"].fillna("").apply(
+                lambda val: any(p.strip().upper() in ex_bp for p in re.split(r"[/;,|\s]+", str(val)) if p.strip())
+            )
+            after = df[~has_excl_bp].copy()
+            _record_step(tracker, "exclude_bioprojects", df, after, f"n={len(ex_bp)}")
+            df = after
+        else:
+            _record_step(tracker, "exclude_bioprojects", df, df, "column_missing")
     else:
         _record_step(tracker, "exclude_bioprojects", df, df, "disabled")
 
-    # 6. Valid TaxID & TaxonKit annotation
-    after = df[df["TaxID"].notna() & (df["TaxID"] > 0)].copy()
-    after["TaxID"] = after["TaxID"].astype(int)
+    # 6. Strict positive integer TaxID & TaxonKit annotation
+    after = df[df["TaxID"].notna()].copy()
+    after["TaxID"] = after["TaxID"].astype("int64")
     _record_step(tracker, "valid_taxid", df, after)
     df = after
 
-    tax_df = annotate_taxonomy_with_taxonkit(df["TaxID"].unique().tolist(), cfg.paths.taxonkit_db)
-    # Strip any pre-existing taxonomy columns before merging
-    drop_existing = [c for c in tax_df.columns if c != "TaxID" and c in df.columns]
-    if drop_existing:
-        df = df.drop(columns=drop_existing)
-    df = df.merge(tax_df, on="TaxID", how="left")
-    for col in ("Lineage", "Superkingdom", "Phylum", "Class", "Order", "Family", "Genus", "Species"):
-        df[col] = df[col].fillna("")
-
-    df["If_chor"] = df["Lineage"].apply(lambda x: "Y" if _lineage_has_taxon(x, "Chordata") else "N")
-    df["If_vert"] = df["Lineage"].apply(lambda x: "Y" if _lineage_has_taxon(x, "Vertebrata") else "N")
-    df["If_mamm"] = df["Lineage"].apply(lambda x: "Y" if _lineage_has_taxon(x, "Mammalia") else "N")
+    if not df.empty:
+        tax_df = annotate_taxonomy_with_taxonkit(df["TaxID"].unique().tolist(), cfg.paths.taxonkit_db)
+        drop_existing = [c for c in TAX_COLS if c in df.columns]
+        if drop_existing:
+            df = df.drop(columns=drop_existing)
+        df = df.merge(tax_df, on="TaxID", how="left")
+        for col in TAX_COLS:
+            df[col] = df[col].fillna("")
+        df["If_chor"] = df["Lineage"].apply(lambda x: "Y" if _lineage_has_taxon(x, "Chordata") else "N")
+        df["If_vert"] = df["Lineage"].apply(lambda x: "Y" if _lineage_has_taxon(x, "Vertebrata") else "N")
+        df["If_mamm"] = df["Lineage"].apply(lambda x: "Y" if _lineage_has_taxon(x, "Mammalia") else "N")
+    else:
+        for col in (*TAX_COLS, "If_chor", "If_vert", "If_mamm"):
+            df[col] = pd.Series(dtype=str)
 
     # 7. Target taxon filter (default: Vertebrata)
     target = (cfg.filter.target_taxon or "").strip()
@@ -236,6 +324,7 @@ def run_filter(cfg: PipelineConfig, overwrite: bool = False) -> Path:
     df = df.reset_index(drop=True)
     atomic_write_tsv(df, out_tsv)
     tracker.save()
+    write_stage_manifest(out_dir, "filter", fp, [in_tsv], [out_tsv])
     logging.info(
         "[Stage 2: filter] Saved %s (%d runs, %d BioSamples)",
         out_tsv,

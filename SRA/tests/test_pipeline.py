@@ -23,6 +23,7 @@ from food_sra.config import (
     PipelineConfig,
     RefSelectConfig,
     expand_path,
+    load_config,
 )
 from food_sra.fetch import (
     _fetch_pdat_range_recursive,
@@ -30,17 +31,26 @@ from food_sra.fetch import (
     read_runinfo_file,
     run_fetch,
 )
-from food_sra.filter import run_filter
-from food_sra.aggregate import parse_biosample_xml_records, run_aggregate
+from food_sra.filter import _lineage_has_taxon, run_filter
+from food_sra.aggregate import _fetch_all_biosamples, parse_biosample_xml_records, run_aggregate
 from food_sra.ref_select import (
     ASSEMBLY_SUMMARY_COLS,
+    AssemblyCandidate,
     AssemblyIndex,
+    _enrich_candidates_ftp,
     compute_n90_from_assembly_report,
     parse_assembly_stats_text,
+    query_assembly_ftp,
     run_ref_select,
     select_reference_for_taxon,
 )
-from food_sra.candidates import run_select_candidates
+from food_sra.candidates import (
+    _is_biosample_disease_or_tumor,
+    _is_cell_line,
+    _is_inbred_strain,
+    _is_pure_germline_or_gamete,
+    run_select_candidates,
+)
 from food_sra.io_utils import FunnelTracker, JsonlCache
 
 
@@ -156,6 +166,15 @@ class TestFoodSraPipeline(unittest.TestCase):
             self.assertEqual(epost_batches, [100, 100, 50])
             txt = day_leaves[0].read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(txt), 4)  # 1 header + 3 epost batches
+
+            # Error payload or missing count must raise rather than cache empty success
+            with patch("food_sra.fetch._esearch_sra", side_effect=RuntimeError("NCBI esearch API error")):
+                with self.assertRaises(RuntimeError):
+                    _fetch_pdat_range_recursive("q", "2026/05/06", "2026/05/06", tdir / "chunks", cfg, overwrite=True)
+
+            with patch("food_sra.fetch._esearch_sra", return_value={"webenv": "W", "querykey": "1"}):
+                with self.assertRaises(RuntimeError):
+                    _fetch_pdat_range_recursive("q", "2026/05/07", "2026/05/07", tdir / "chunks", cfg, overwrite=True)
 
     def test_parse_biosample_xml_and_assembly_stats(self):
         xml = """
@@ -273,9 +292,10 @@ class TestFoodSraPipeline(unittest.TestCase):
                 }
             }
 
-            # 0. Existing reference reuse
+            # 0. Existing reference pinning (superseded assembly still pinned cleanly)
             r_reuse = select_reference_for_taxon(9999, "Sus scrofa", "Sus scrofa", "Sus", idx, existing, cache, cfg)
-            self.assertEqual(r_reuse["Ref_Decision"], "REUSE")
+            self.assertEqual(r_reuse["Ref_Decision"], "REUSE_PINNED_SUPERSEDED")
+            self.assertEqual(r_reuse["Ref_QC_Status"], "PASS_PINNED")
             self.assertEqual(r_reuse["Assembly"], "GCF_000000001.1")
             self.assertEqual(r_reuse["RefSeq"], "Y")
 
@@ -426,8 +446,8 @@ class TestFoodSraPipeline(unittest.TestCase):
 
             JsonlCache(out_dir / "cache" / "assembly_ftp_cache.jsonl", "accession").put_many(
                 [
-                    {"accession": "GCF_000001001.1", "ftp_stats_ok": True, "scaffold_n90": 20_000_000, "contig_count": 50, "has_gff": "Y", "has_gtf": "Y"},
-                    {"accession": "GCA_000001005.1", "ftp_stats_ok": True, "scaffold_n90": 100_000, "contig_count": 5000, "has_gff": "N", "has_gtf": "N"},
+                    {"accession": "GCF_000001001.1", "ftp_stats_ok": True, "scaffold_n90": 20_000_000, "contig_count": 50, "has_gff": "Y", "has_gtf": "Y", "n90_status": "ok"},
+                    {"accession": "GCA_000001005.1", "ftp_stats_ok": True, "scaffold_n90": 100_000, "contig_count": 5000, "has_gff": "N", "has_gtf": "N", "n90_status": "ok"},
                 ]
             )
             run_ref_select(cfg, overwrite=True)
@@ -453,6 +473,12 @@ class TestFoodSraPipeline(unittest.TestCase):
             self.assertTrue((out_dir / "05_candidates.xlsx").exists())
             self.assertTrue((out_dir / "05_excluded_metadata.tsv").exists())
             self.assertTrue((out_dir / "pipeline_summary.md").exists())
+
+            # Config change must invalidate Stage 5 manifest even when overwrite=False (P1-9)
+            cfg.candidates.min_depth = 22.0
+            run_select_candidates(cfg, overwrite=False)
+            cand_22 = pd.read_csv(cand_path, sep="\t", dtype=str)
+            self.assertEqual(cand_22["BioSample"].tolist(), ["SAMN_KEEP"])
 
     def test_deterministic_metadata_qc_filters(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -656,6 +682,249 @@ class TestFoodSraPipeline(unittest.TestCase):
             tracker = FunnelTracker(out_dir)
             for rec in tracker.records:
                 rec.validate()
+
+    def test_audit_p0_p1_p2_regressions(self):
+        import re
+
+        # 1. P1-7: Single-root <BioSample>, multi-value Tissue, spaced keys, missing retry & ok preservation
+        xml_single = (
+            '<BioSample accession="SAMN_X">'
+            '<Attributes>'
+            '<Attribute attribute_name="tissue">testis</Attribute>'
+            '<Attribute attribute_name="tissue">heart</Attribute>'
+            '<Attribute attribute_name="cell line">HeLa</Attribute>'
+            '<Attribute display_name="genetic background">CAST/EiJ</Attribute>'
+            '<Attribute harmonized_name="tumor">yes</Attribute>'
+            '</Attributes></BioSample>'
+        )
+        parsed = parse_biosample_xml_records(xml_single)
+        self.assertEqual(parsed["SAMN_X"]["Tissue"], "testis; heart")
+        self.assertEqual(parsed["SAMN_X"]["Strain_Genotype"], "genetic_background=CAST/EiJ")
+        self.assertIn("cell_line=HeLa", parsed["SAMN_X"]["Sample_Attributes_Note"])
+        self.assertIn("tumor=yes", parsed["SAMN_X"]["Sample_Attributes_Note"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Failed refresh must not overwrite prior ok cache; missing status must retry
+            bcache = JsonlCache(tdir / "bs.jsonl", "BioSample")
+            bcache.put_many([
+                {"BioSample": "B_MISS", "Strain_Genotype": "", "status": "missing"},
+                {"BioSample": "B_OK", "Strain_Genotype": "", "status": "ok"},
+            ])
+            cfg_ag = PipelineConfig(paths=PathsConfig(output_dir=str(tdir), ref_dir=str(tdir / "ref")))
+            with patch("food_sra.aggregate.fetch_biosample_batch", return_value={}) as m_fb:
+                _, cur_miss = _fetch_all_biosamples(["B_MISS", "B_OK"], bcache, cfg_ag)
+                self.assertEqual(m_fb.call_count, 2)  # batch + single retry only for B_MISS
+                self.assertEqual(cur_miss, 1)
+                self.assertEqual(bcache.get("B_OK")["status"], "ok")
+
+            # 2. P0-3 (# mid-line) + P0-4 (tiered species & hybrid collision) + P0-1/P0-2 (pinned REUSE)
+            ref_dir = tdir / "ref"
+            ref_dir.mkdir()
+            hash_row = _make_asm_row("GCF_019320065.1", 1574408, 1574408, "Cervus canadensis", "Chromosome", contig_count=20)
+            cols_hash = hash_row.split("\t")
+            cols_hash[ASSEMBLY_SUMMARY_COLS.index("isolate")] = "Bull #8, Minnesota"
+            hash_row = "\t".join(cols_hash)
+
+            (ref_dir / "assembly_summary_refseq.txt").write_text(
+                "\n".join([
+                    "#" + "\t".join(ASSEMBLY_SUMMARY_COLS),
+                    hash_row,
+                    _make_asm_row("GCF_099900001.1", 9910, 9910, "Bos taurus", "Chromosome", genome_size=2_700_000_000),
+                    _make_asm_row("GCF_054392235.1", 9823, 9823, "Sus scrofa", "Chromosome", genome_size=2_500_000_000, annot="NCBI Sus scrofa Annotation"),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (ref_dir / "assembly_summary_genbank.txt").write_text(
+                "\n".join([
+                    "#" + "\t".join(ASSEMBLY_SUMMARY_COLS),
+                    _make_asm_row("GCA_988222615.1", 88101, 88101, "Tropheops sp. 'mauve'", "Chromosome", contig_count=40),
+                    _make_asm_row("GCA_988223295.1", 88102, 88101, "Tropheops sp. 'mauve' x Astatotilapia calliptera", "Chromosome", contig_count=10),
+                    _make_asm_row("GCA_018282365.1", 88200, 88200, "Bos taurus x Bison bison", "Chromosome", contig_count=30),
+                    _make_asm_row("GCA_062101935.1", 9825, 9823, "Sus scrofa domesticus", "Chromosome", contig_count=20),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            idx = AssemblyIndex(ref_dir, min_genome_size=1_000_000)
+            self.assertIn("GCF_019320065.1", idx.by_acc)  # P0-3 fixed
+
+            fcache = JsonlCache(tdir / "ftp.jsonl", "accession")
+            for acc in (
+                "GCF_019320065.1",
+                "GCF_099900001.1",
+                "GCF_054392235.1",
+                "GCA_988222615.1",
+                "GCA_988223295.1",
+                "GCA_018282365.1",
+                "GCA_062101935.1",
+            ):
+                has_ann = "N" if acc == "GCA_062101935.1" else "Y"
+                fcache.put_many([{"accession": acc, "ftp_stats_ok": True, "scaffold_n90": 20_000_000, "contig_count": 20, "has_gff": has_ann, "has_gtf": has_ann, "n90_status": "ok"}])
+
+            cfg_ref = PipelineConfig(paths=PathsConfig(output_dir=str(tdir), ref_dir=str(ref_dir)))
+            # Exact TaxID wins over better-contig hybrid sharing species_taxid
+            r_trop = select_reference_for_taxon(88101, "Tropheops sp. 'mauve'", "", "Tropheops", idx, {}, fcache, cfg_ref)
+            self.assertEqual(r_trop["Assembly"], "GCA_988222615.1")
+            # Hybrid Bos x Bison picks exact GCA_018282365.1 over pure Bos taurus RefSeq
+            r_hyb = select_reference_for_taxon(88200, "Bos taurus x Bison bison", "", "Bos", idx, {}, fcache, cfg_ref)
+            self.assertEqual(r_hyb["Assembly"], "GCA_018282365.1")
+            # Clean subspecies picks same-species RefSeq+GFF over unannotated exact_taxid GenBank
+            r_sub = select_reference_for_taxon(9825, "Sus scrofa domesticus", "Sus scrofa", "Sus", idx, {}, fcache, cfg_ref)
+            self.assertEqual(r_sub["Assembly"], "GCF_054392235.1")
+            self.assertEqual(r_sub["Ref_Match_Level"], "species_taxid")
+
+            # Pinned REUSE: invalid "bad" falls back; superseded NCBI accession stays PASS_PINNED; summary hit syncs size
+            existing = {
+                9910: {"Assembly": "GCF_099900001.1", "GenomeSize": 2_500_000_000, "SourceTier": "tier1"},
+                7777: {"Assembly": "GCF_000003025.6", "Assembly_level": "Chromosome", "GenomeSize": 2_500_000_000, "HasGFF": "Y", "HasGTF": "N", "SourceTier": "tier1"},
+                1574408: {"Assembly": "bad", "GenomeSize": 10, "SourceTier": "tier1"},
+            }
+            r_sync = select_reference_for_taxon(9910, "Bos taurus", "Bos taurus", "Bos", idx, existing, fcache, cfg_ref)
+            self.assertEqual(r_sync["Ref_Decision"], "REUSE_VERIFIED")
+            self.assertEqual(r_sync["GenomeSize"], 2_700_000_000)
+
+            r_sup = select_reference_for_taxon(7777, "Sus scrofa", "Sus scrofa", "Sus", idx, existing, fcache, cfg_ref)
+            self.assertEqual(r_sup["Ref_Decision"], "REUSE_PINNED_SUPERSEDED")
+            self.assertEqual(r_sup["Ref_QC_Status"], "PASS_PINNED")
+
+            r_bad = select_reference_for_taxon(1574408, "Cervus canadensis", "Cervus canadensis", "Cervus", idx, existing, fcache, cfg_ref)
+            self.assertEqual(r_bad["Ref_Decision"], "SAME_SPECIES_PASS")
+            self.assertEqual(r_bad["Assembly"], "GCF_019320065.1")
+
+            # 3. P1-2: FTP transient error preserves unknown ("") & retries, while unavailable does not retry
+            with patch("food_sra.ref_select._get_session") as m_sess:
+                m_sess.return_value.get.side_effect = TimeoutError("boom")
+                m_sess.return_value.head.side_effect = TimeoutError("boom")
+                ftp_res = query_assembly_ftp("GCA_X", "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/X/GCA_X", timeout_sec=1, retries=0)
+                self.assertEqual(ftp_res["has_gff"], "")
+                self.assertEqual(ftp_res["has_gtf"], "")
+                self.assertEqual(ftp_res["n90_status"], "unknown")
+
+            rcache = JsonlCache(tdir / "ftp_retry.jsonl", "accession")
+            rcache.put_many([
+                {"accession": "GCA_UNK", "scaffold_n90": 0, "has_gff": "", "has_gtf": "", "gff_http": 0, "gtf_http": 0, "n90_status": "unknown"},
+                {"accession": "GCA_404", "scaffold_n90": 0, "has_gff": "N", "has_gtf": "N", "gff_http": 404, "gtf_http": 404, "n90_status": "unavailable"},
+            ])
+            c_unk = AssemblyCandidate("GCA_UNK", "genbank", 1, 1, "Sp1", "Chromosome", 10_000_000, "2025", "https://ftp.ncbi.nlm.nih.gov/x", 10, False)
+            c_404 = AssemblyCandidate("GCA_404", "genbank", 1, 1, "Sp1", "Contig", 10_000_000, "2025", "https://ftp.ncbi.nlm.nih.gov/y", 10, False)
+            with patch(
+                "food_sra.ref_select.query_assembly_ftp",
+                return_value={"accession": "GCA_UNK", "ftp_stats_ok": True, "scaffold_n90": 5_000_000, "scaffold_n50": 0, "scaffold_l50": 0, "scaffold_count": 1, "contig_count": 10, "has_gff": "N", "has_gtf": "N", "gff_http": 404, "gtf_http": 404, "n90_status": "ok", "n90_source": "assembly_stats"},
+            ) as m_q:
+                _enrich_candidates_ftp([c_unk, c_404], rcache, cfg_ref)
+                self.assertEqual(m_q.call_count, 1)
+                self.assertEqual(m_q.call_args[0][0], "GCA_UNK")
+
+            # 4. P1-3: Batch scanner advances past first failing batch to find #21 passing Contig
+            many_rows = ["#" + "\t".join(ASSEMBLY_SUMMARY_COLS)]
+            many_ftp = []
+            for k in range(1, 22):
+                acc = f"GCA_{k:09d}.1"
+                many_rows.append(_make_asm_row(acc, 5050, 5050, "Batch test", "Contig", contig_count=100 + k))
+                many_ftp.append({
+                    "accession": acc,
+                    "ftp_stats_ok": True,
+                    "scaffold_n90": 2_000_000 if k == 21 else 500_000,
+                    "contig_count": 100 + k,
+                    "has_gff": "N",
+                    "has_gtf": "N",
+                    "n90_status": "ok",
+                })
+            bref_dir = tdir / "bref"
+            bref_dir.mkdir()
+            (bref_dir / "assembly_summary_refseq.txt").write_text("#" + "\t".join(ASSEMBLY_SUMMARY_COLS) + "\n", encoding="utf-8")
+            (bref_dir / "assembly_summary_genbank.txt").write_text("\n".join(many_rows) + "\n", encoding="utf-8")
+            bidx = AssemblyIndex(bref_dir, min_genome_size=1_000_000)
+            bfcache = JsonlCache(tdir / "bftp.jsonl", "accession")
+            bfcache.put_many(many_ftp)
+            bcfg = PipelineConfig(
+                paths=PathsConfig(output_dir=str(tdir), ref_dir=str(bref_dir)),
+                ref_select=RefSelectConfig(max_ftp_candidates_per_taxid=20),
+            )
+            r_batch = select_reference_for_taxon(5050, "Batch test", "Batch test", "Batch", bidx, {}, bfcache, bcfg)
+            self.assertEqual(r_batch["Ref_QC_Status"], "PASS")
+            self.assertEqual(r_batch["Assembly"], "GCA_000000021.1")
+
+            # 5. P0-5, P0-6, P1-4, P1-5, P1-6 metadata predicates
+            self.assertTrue(_is_biosample_disease_or_tumor(pd.Series({"Sample_Attributes_Note": "tumor=yes"})))
+            self.assertTrue(_is_biosample_disease_or_tumor(pd.Series({"Sample_Attributes_Note": "isolate=Rare disease patient"})))
+            self.assertTrue(_is_biosample_disease_or_tumor(pd.Series({"Tissue": "LUSC matched non-tumour lung"})))
+            self.assertFalse(_is_biosample_disease_or_tumor(pd.Series({"Tissue": "non-tumour lung", "Sample_Attributes_Note": "disease=unknown; tumor=missing"})))
+
+            self.assertTrue(_is_pure_germline_or_gamete(pd.Series({"Tissue": "Gonads"})))
+            self.assertTrue(_is_pure_germline_or_gamete(pd.Series({"Tissue": "Milt"})))
+            self.assertFalse(_is_pure_germline_or_gamete(pd.Series({"Tissue": "Heart, spleen and testis"})))
+
+            self.assertTrue(_is_cell_line(pd.Series({"Sample_Names": "A;B;C;D;E;HeLa"})))
+            self.assertTrue(_is_cell_line(pd.Series({"Sample_Names": "LCL_rep1"})))
+            self.assertTrue(_is_cell_line(pd.Series({"Sample_Names": "NA19315_ONT"})))
+            self.assertTrue(_is_cell_line(pd.Series({"Sample_Attributes_Note": "sample_type=organoids"})))
+            self.assertTrue(_is_cell_line(pd.Series({"Sample_Attributes_Note": "biomaterial_provider=Korean Cell Line Bank"})))
+            self.assertTrue(_is_cell_line(pd.Series({"Tissue": "Large intestine, colon", "Sample_Attributes_Note": "biomaterial_provider=ATCC", "Library_Names": "Sample A38 Parental Clone DLD-1 Long Read Sequencing"})))
+            self.assertFalse(_is_cell_line(pd.Series({"Sample_Names": "fish-hap1", "TaxID": "8000", "Sample_Attributes_Note": "cell_line=spleen"})))
+            self.assertFalse(_is_cell_line(pd.Series({"Tissue": "Fibroblast", "Sample_Attributes_Note": "cell_line=primary fibroblast"})))
+
+            pats = [re.compile(p, re.I) for p in CandidateConfig().inbred_strain_patterns]
+            self.assertTrue(_is_inbred_strain(pd.Series({"Strain_Genotype": "C57BL/6J_Female"}), pats))
+            self.assertTrue(_is_inbred_strain(pd.Series({"Strain_Genotype": "C57BL/6J; genotype=wild-type"}), pats))
+            self.assertFalse(_is_inbred_strain(pd.Series({"Strain_Genotype": "Wistar"}), pats))
+            self.assertFalse(_is_inbred_strain(pd.Series({"Strain_Genotype": "C57BL/6J x CAST/EiJ"}), pats))
+            self.assertFalse(_is_inbred_strain(pd.Series({"Strain_Genotype": "C57BL/6J", "Sample_Attributes_Note": "isolate=F1_01"}), pats))
+
+            # 6. P1-1 (hash dedup) + P1-8 (unrounded 19.996 < 20) + P0-8 (strict Consent) + P3-1 (empty table)
+            s2_dup = tdir / "dup_s2"
+            s2_dup.mkdir()
+            pd.DataFrame([
+                {"Run": "SRR1", "BioSample": "BS_DUP", "TaxID": 9606, "ScientificName": "Homo sapiens", "Lineage": "Vertebrata",
+                 "If_chor": "Y", "If_vert": "Y", "If_mamm": "Y", "bases": "13000000000", "spots": "1000000", "size_MB": "1000",
+                 "avgLength": "13000", "BioProject": "PRJ1", "SRAStudy": "SRP1", "Model": "PromethION", "Consent": "public",
+                 "ReleaseDate": "2026-01-01", "SampleName": "S1", "LibraryName": "L1", "RunHash": "RH1", "ReadHash": "RDH1"},
+                {"Run": "SRR2", "BioSample": "BS_DUP", "TaxID": 9606, "ScientificName": "Homo sapiens", "Lineage": "Vertebrata",
+                 "If_chor": "Y", "If_vert": "Y", "If_mamm": "Y", "bases": "13000000000", "spots": "1000000", "size_MB": "1000",
+                 "avgLength": "13000", "BioProject": "PRJ1", "SRAStudy": "SRP1", "Model": "PromethION", "Consent": "public",
+                 "ReleaseDate": "2026-01-01", "SampleName": "S1", "LibraryName": "L1", "RunHash": "RH1", "ReadHash": "RDH1"},
+            ]).to_csv(s2_dup / "02_sra_runs_filtered.tsv", sep="\t", index=False)
+            JsonlCache(s2_dup / "cache" / "biosample_cache.jsonl", "BioSample").put_many([
+                {"BioSample": "BS_DUP", "Sex": "male", "Tissue": "Blood", "Strain_Genotype": "", "Sample_Attributes_Note": "", "status": "ok"}
+            ])
+            cfg_dup = PipelineConfig(paths=PathsConfig(output_dir=str(s2_dup), ref_dir=str(ref_dir)))
+            run_aggregate(cfg_dup, overwrite=True)
+            ag_df = pd.read_csv(s2_dup / "03_biosample_integrated.tsv", sep="\t", dtype=str)
+            self.assertEqual(int(ag_df.loc[0, "RunCount"]), 1)
+            self.assertEqual(int(ag_df.loc[0, "Dup_Runs_Excluded"]), 1)
+            self.assertEqual(int(ag_df.loc[0, "Total_Bases"]), 13000000000)
+
+            # Unrounded 19.996 < 20.0 rejected in Stage 5, and missing Consent raises
+            s5_t = tdir / "s5_t"
+            s5_t.mkdir()
+            pd.DataFrame([
+                {"BioSample": "BS_EDGE", "Class": "Mammalia", "Order": "Primates", "ScientificName": "Test sp", "TaxID": "1",
+                 "Total_Bases": "19996000", "GenomeSize": "1000000", "Depth": "20.00", "Avg_Read_Len": "10000", "Spots": "2000",
+                 "Consent": "public", "Ref_QC_Status": "PASS", "Ref_Decision": "SAME_SPECIES_PASS", "Ref_Source_Species": "Test sp",
+                 "Assembly": "GCF_1", "Scaffold_N90": "10000000", "Runs": "SRR_E", "RunCount": "1"}
+            ]).to_csv(s5_t / "04_biosample_with_ref.tsv", sep="\t", index=False)
+            pd.DataFrame([{"Run": "SRR_E", "BioSample": "BS_EDGE", "Consent": "public", "bases": "19996000"}]).to_csv(
+                s5_t / "02_sra_runs_filtered.tsv", sep="\t", index=False
+            )
+            cfg_s5 = PipelineConfig(paths=PathsConfig(output_dir=str(s5_t), ref_dir=str(ref_dir)))
+            c_edge = pd.read_csv(run_select_candidates(cfg_s5, overwrite=True), sep="\t", dtype=str)
+            self.assertTrue(c_edge.empty)
+
+            # P2-3 & P2-5 & P3-1 checks
+            with self.assertRaises(ValueError):
+                FunnelTracker(tdir).add("s", "bad", "runs", 1, 2)
+            self.assertFalse(_lineage_has_taxon("Anything;non-Vertebrata isolate", "Vertebrata"))
+            self.assertTrue(_lineage_has_taxon("Eukaryota;Vertebrata;Mammalia", "Vertebrata"))
+
+            with self.assertRaises(ValueError):
+                load_config_from_dict_helper(tdir, {"paths": {"output_dir": "./o", "ref_dir": "./r"}, "filters": {}})
+
+
+def load_config_from_dict_helper(tdir: Path, payload: dict):
+    import yaml
+    p = tdir / "bad.yaml"
+    p.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    return load_config(p)
 
 
 if __name__ == "__main__":

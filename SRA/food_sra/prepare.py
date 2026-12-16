@@ -9,8 +9,8 @@ import subprocess
 import tarfile
 import requests
 
-from .config import PipelineConfig
-from .io_utils import load_exclude_biosamples, load_existing_refs
+from .config import PipelineConfig, config_fingerprint
+from .io_utils import load_exclude_biosamples, load_existing_refs, write_stage_manifest
 
 TAXDUMP_URL = "https://ftp.ncbi.nih.gov/pub/taxonomy/taxdump.tar.gz"
 ASSEMBLY_URLS = {
@@ -38,14 +38,21 @@ def _download_file(url: str, dest: Path, timeout: int = 300) -> None:
 def _validate_assembly_summary(path: Path) -> None:
     if not path.exists() or path.stat().st_size == 0:
         raise RuntimeError(f"Missing or empty assembly summary: {path}")
+    has_header = False
+    has_data = False
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        for _ in range(10):
-            line = fh.readline()
-            if not line:
-                break
-            if "assembly_accession" in line and "taxid" in line:
-                return
-    raise RuntimeError(f"Unexpected format in assembly summary file: {path}")
+        for line in fh:
+            if line.startswith("#"):
+                if "assembly_accession" in line and "taxid" in line:
+                    has_header = True
+                continue
+            if line.strip():
+                if len(line.rstrip("\r\n").split("\t")) >= 20:
+                    has_data = True
+                    break
+                raise RuntimeError(f"Malformed data line in assembly summary: {path}")
+    if not has_header or not has_data:
+        raise RuntimeError(f"Incomplete or header-only assembly summary file: {path}")
 
 
 def run_prepare(cfg: PipelineConfig, overwrite: bool = False) -> dict[str, str]:
@@ -94,6 +101,18 @@ def run_prepare(cfg: PipelineConfig, overwrite: bool = False) -> dict[str, str]:
         "[Stage 0: prepare] Done. exclude_biosamples=%d, existing_refs=%d",
         len(excluded),
         len(existing_refs),
+    )
+    out_paths = [Path(cfg.paths.ref_dir) / fname for fname in ASSEMBLY_URLS]
+    if cfg.paths.exclude_biosamples_file:
+        out_paths.append(Path(cfg.paths.exclude_biosamples_file))
+    if cfg.paths.existing_refs_file:
+        out_paths.append(Path(cfg.paths.existing_refs_file))
+    write_stage_manifest(
+        cfg.paths.output_dir,
+        "prepare",
+        config_fingerprint(cfg, ("paths",)),
+        [],
+        out_paths,
     )
     return {
         "taxonkit_db": str(taxonkit_dir),

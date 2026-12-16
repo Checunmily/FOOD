@@ -3,49 +3,133 @@
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 import logging
 from pathlib import Path
 import re
 import pandas as pd
 
-from .config import PipelineConfig
+from .config import PipelineConfig, config_fingerprint
 from .io_utils import (
     FunnelTracker,
     atomic_write_tsv,
     atomic_write_xlsx,
+    is_stage_fresh,
     load_exclude_biosamples,
+    write_stage_manifest,
 )
 
-_DIS_PLACEHOLDER_PAT = re.compile(
-    r"(?:disease|host_disease)\s*=\s*(?:missing|not\s+applicable|not\s+collected|not\s+provided|"
-    r"not\s+determined|na|n/a|none|normal|healthy|control|no|wt|wild[\s_-]?type)\b",
-    re.IGNORECASE,
-)
-_DIS_KEY_PAT = re.compile(r"(?:disease|host_disease)\s*=\s*([^;]+)", re.IGNORECASE)
-_TUMOR_TISSUE_PAT = re.compile(
-    r"\b(tumou?r|cancer|carcinoma|melanoma|lymphoma|sarcoma|leukem\w*|glioma|adenoma|neoplasm|metasta\w*)\b",
+_BENIGN_OR_UNKNOWN_DIS = {
+    "",
+    "missing",
+    "not applicable",
+    "not_applicable",
+    "not collected",
+    "not provided",
+    "not determined",
+    "unknown",
+    "na",
+    "n/a",
+    "none",
+    "normal",
+    "healthy",
+    "control",
+    "no",
+    "no evidence",
+    "wt",
+    "wild type",
+    "wild-type",
+    "-",
+}
+
+_NON_TUMOR_VALS = {
+    "",
+    "no",
+    "n",
+    "false",
+    "0",
+    "none",
+    "not applicable",
+    "not_applicable",
+    "na",
+    "n/a",
+    "missing",
+    "unknown",
+    "not collected",
+    "not determined",
+    "-",
+}
+
+_NEGATION_PHRASES_RE = re.compile(
+    r"\b(?:non[\s_-]+tumou?r\w*|no[\s_-]+tumou?r\w*|tumou?r[\s_-]+free|"
+    r"non[\s_-]+cancer\w*|cancer[\s_-]+free)\b",
     re.IGNORECASE,
 )
 
-_CELL_PLACEHOLDER_PAT = re.compile(
-    r"(?:cell_line|cell\s*type|cell_type|sample_type)\s*=\s*(?:missing|not\s+applicable|not\s+collected|"
-    r"not\s+provided|not\s+determined|na|n/a|none)\b",
-    re.IGNORECASE,
-)
-_CELL_LINE_KEY_PAT = re.compile(r"cell_line\s*=\s*([^;]+)", re.IGNORECASE)
-_CELL_LINE_KW_PAT = re.compile(
-    r"\b(cell[\s_-]?line|lymphoblast|lymphoblastoid|lcl|ebv[\s_-]?transform\w*|coriell|"
-    r"gm\d{4,5}|hg0\d{4}|na\d{5}|chm13|hap1|hela|k562|hek293\w*|colo829|hcc\d{3,4}|"
-    r"mcf-?7|a549|jurkat|u2os|ipsc|hesc|embryonic\s+stem|parthenogen\w*|organoid|"
-    r"atcc|cho|immortaliz\w*|subclone|stem\s+cell)\b",
+_DISEASE_CLINICAL_KW_RE = re.compile(
+    r"\b(tumou?r|cancer|carcinoma|adenocarcinoma|melanoma|lymphoma|sarcoma|"
+    r"leukem\w*|leukaem\w*|glioma|adenoma|neoplasm|metasta\w*|"
+    r"lusc|luad|nsclc|sclc|ccrcc|pdac|aml|gbm|"
+    r"pulmonary\s+arterial\s+hypertension)\b",
     re.IGNORECASE,
 )
 
-_PURE_GERMLINE_PAT = re.compile(
-    r"^\s*(sperm|semen|spermatozoa|oocyte|ovum|gamete|gonad|testis|testes|ovary|ovaries|blastocyst)\s*$",
+_PATIENT_RE = re.compile(r"\bpatient\b", re.IGNORECASE)
+
+_CELL_LINE_PLACEHOLDERS = {
+    "",
+    "missing",
+    "not applicable",
+    "not_applicable",
+    "not collected",
+    "not provided",
+    "not determined",
+    "unknown",
+    "na",
+    "n/a",
+    "none",
+    "no",
+    "-",
+}
+
+# Primary somatic tissues sometimes mistakenly put into a generic `cell_line` XML slot
+_NON_CELLLINE_TISSUE_VALS = {
+    "primary fibroblast",
+    "fibroblast",
+    "spleen",
+    "blood",
+    "whole blood",
+    "liver",
+    "muscle",
+    "skin",
+    "brain",
+    "kidney",
+    "heart",
+    "lung",
+    "whole organism",
+}
+
+_CELL_LINE_KW_RE = re.compile(
+    r"\b(cell\s+line|cell\s+bank|lymphoblast|lymphoblastoid|lcl|ebv\s+transform\w*|coriell|"
+    r"gm\d{4,5}|hg0\d{2,4}|na\d{5}|chm13|hela|k562|hek293\w*|colo829|hcc\d{3,4}|"
+    r"mcf\s*7|a549|dld\s*1|jurkat|u2os|ipscs?|hescs?|embryonic\s+stem\s+cells?|"
+    r"embryonic\s+stem|parthenogen\w*|organoids?|cho(?:\s+k1)?|immortaliz\w*|"
+    r"parental\s+clone|ko\s+clone|subclone|stem\s+cells?)\b",
     re.IGNORECASE,
 )
-_HYBRID_EXEMPT_PAT = re.compile(r"\b(f1|hybrid|cross|outbred|wild)\b", re.IGNORECASE)
+
+_GERMLINE_TOKEN_RE = re.compile(
+    r"^(?:sperm|semen|milt|spermatozoa|oocytes?|ovum|ova|gametes?|gonads?|"
+    r"testis|testes|testicular\s+tissue|testis\s+tissue|ovary|ovaries|ovarian\s+tissue|"
+    r"blastocysts?|germ\s+cells?)$",
+    re.IGNORECASE,
+)
+
+_WT_STRIP_RE = re.compile(r"\b(?:wild[\s_-]+type|wt)\b", re.IGNORECASE)
+_HYBRID_EXEMPT_RE = re.compile(
+    r"(?:\b(?:f1|hybrid|cross|outbred|wild[\s_-]+derived|wild[\s_-]+caught)\b|(?:^|\s)[x×](?:\s|$))",
+    re.IGNORECASE,
+)
 
 
 def _row_str(row: pd.Series, col: str) -> str:
@@ -54,15 +138,53 @@ def _row_str(row: pd.Series, col: str) -> str:
     return str(row[col]).strip()
 
 
+def _parse_kv_note(note: str) -> dict[str, list[str]]:
+    kv: dict[str, list[str]] = {}
+    if not note:
+        return kv
+    for part in str(note).split(";"):
+        chunk = part.strip()
+        if "=" not in chunk:
+            continue
+        k, v = chunk.split("=", 1)
+        kn = re.sub(r"[\s_-]+", "_", k.strip().lower())
+        val = v.strip()
+        if kn and val:
+            kv.setdefault(kn, []).append(val)
+    return kv
+
+
+def _norm_tokens(text: str) -> str:
+    return re.sub(r"[\s_-]+", " ", str(text or "")).strip()
+
+
 def _is_biosample_disease_or_tumor(row: pd.Series) -> bool:
     note = _row_str(row, "Sample_Attributes_Note")
     tissue = _row_str(row, "Tissue")
-    cleaned_note = _DIS_PLACEHOLDER_PAT.sub("", note)
-    for m in _DIS_KEY_PAT.finditer(cleaned_note):
-        if m.group(1).strip():
+    kv = _parse_kv_note(note)
+
+    for key in ("disease", "host_disease"):
+        for val in kv.get(key, []):
+            v_norm = val.strip().lower()
+            if v_norm not in _BENIGN_OR_UNKNOWN_DIS:
+                return True
+
+    for val in kv.get("tumor", []):
+        v_norm = val.strip().lower()
+        if v_norm not in _NON_TUMOR_VALS:
             return True
-    if _TUMOR_TISSUE_PAT.search(tissue):
+
+    # Mask localized negation ("non-tumour lung") while preserving cancer cohort tags ("LUSC") & isolate disease
+    tis_masked = _NEGATION_PHRASES_RE.sub(" ", _norm_tokens(tissue))
+    if _DISEASE_CLINICAL_KW_RE.search(tis_masked):
         return True
+
+    for key in ("isolate", "source_name"):
+        for val in kv.get(key, []):
+            val_masked = _NEGATION_PHRASES_RE.sub(" ", _norm_tokens(val))
+            if _DISEASE_CLINICAL_KW_RE.search(val_masked) or _PATIENT_RE.search(val_masked):
+                return True
+
     return False
 
 
@@ -70,17 +192,44 @@ def _is_cell_line(row: pd.Series) -> bool:
     note = _row_str(row, "Sample_Attributes_Note")
     tissue = _row_str(row, "Tissue")
     sample_names = _row_str(row, "Sample_Names")
-    cleaned_note = _CELL_PLACEHOLDER_PAT.sub("", note)
-    for m in _CELL_LINE_KEY_PAT.finditer(cleaned_note):
-        if m.group(1).strip():
-            return True
-    blob = " ".join(part for part in (tissue, cleaned_note, sample_names) if part)
-    return bool(_CELL_LINE_KW_PAT.search(blob))
+    lib_names = _row_str(row, "Library_Names")
+    taxid = _row_str(row, "TaxID")
+    kv = _parse_kv_note(note)
+
+    for val in kv.get("cell_line", []):
+        vl = val.strip().lower()
+        if vl in _CELL_LINE_PLACEHOLDERS or vl in _NON_CELLLINE_TISSUE_VALS:
+            continue
+        if re.search(r"\bhap1\b", vl) and taxid not in {"", "9606"}:
+            continue
+        return True
+
+    # Inspect structured biological fields + sample/library identifiers (excluding biomaterial_provider)
+    struct_vals = [tissue]
+    for key in ("cell_line", "cell_type", "sample_type", "isolate", "source_name"):
+        struct_vals.extend(kv.get(key, []))
+    # Check explicit cell-line repositories in biomaterial_provider (ignore generic ATCC alone)
+    for prov in kv.get("biomaterial_provider", []):
+        pl = prov.lower()
+        if any(tok in pl for tok in ("coriell", "cell line", "cell bank", "dsmz", "ecacc")):
+            struct_vals.append(prov)
+
+    combined = _norm_tokens(" ".join(v for v in (*struct_vals, sample_names, lib_names) if v))
+    if _CELL_LINE_KW_RE.search(combined):
+        return True
+    if taxid == "9606" and re.search(r"\bhap1\b", combined, re.IGNORECASE):
+        return True
+    return False
 
 
 def _is_pure_germline_or_gamete(row: pd.Series) -> bool:
     tissue = _row_str(row, "Tissue")
-    return bool(_PURE_GERMLINE_PAT.match(tissue))
+    if not tissue:
+        return False
+    tokens = [t.strip() for t in re.split(r"[,;/&+]|\band\b", tissue, flags=re.IGNORECASE) if t.strip()]
+    if not tokens:
+        return False
+    return all(_GERMLINE_TOKEN_RE.match(_norm_tokens(t)) for t in tokens)
 
 
 def _is_inbred_strain(row: pd.Series, compiled_patterns: list[re.Pattern[str]]) -> bool:
@@ -88,12 +237,61 @@ def _is_inbred_strain(row: pd.Series, compiled_patterns: list[re.Pattern[str]]) 
         return False
     strain = _row_str(row, "Strain_Genotype")
     note = _row_str(row, "Sample_Attributes_Note")
-    blob = " ".join(part for part in (strain, note) if part)
-    if not blob:
+    sample_names = _row_str(row, "Sample_Names")
+    raw_blob = " ".join(part for part in (strain, note, sample_names) if part)
+    if not raw_blob:
         return False
-    if _HYBRID_EXEMPT_PAT.search(blob):
+    # Replace underscores before regex matching so C57BL/6J_Female matches \b, and keep wild-type non-exempt
+    norm_blob = re.sub(r"_+", " ", raw_blob)
+    exempt_check = _WT_STRIP_RE.sub(" ", norm_blob)
+    if _HYBRID_EXEMPT_RE.search(exempt_check):
         return False
-    return any(pat.search(blob) for pat in compiled_patterns)
+    return any(pat.search(norm_blob) for pat in compiled_patterns)
+
+
+def _row_meets_depth(row: pd.Series, req_depth: float) -> bool:
+    """Exact unrounded Depth check via Total_Bases >= Decimal(req_depth) * GenomeSize."""
+    req_dec = Decimal(str(req_depth))
+    tb_str = _row_str(row, "Total_Bases")
+    gs_str = _row_str(row, "GenomeSize")
+    if tb_str and gs_str:
+        try:
+            tb = Decimal(tb_str)
+            gs = Decimal(gs_str)
+            if gs > 0:
+                return tb >= req_dec * gs
+            return False
+        except Exception:
+            pass
+    d_str = _row_str(row, "Depth")
+    if not d_str:
+        return False
+    try:
+        return Decimal(d_str) >= req_dec
+    except Exception:
+        return False
+
+
+def _row_below_min_rl(row: pd.Series, min_rl: float) -> bool:
+    """Exact unrounded Avg_Read_Len check via Total_Bases < Decimal(min_rl) * Spots."""
+    rl_dec = Decimal(str(min_rl))
+    tb_str = _row_str(row, "Total_Bases")
+    sp_str = _row_str(row, "Spots")
+    if tb_str and sp_str:
+        try:
+            tb = Decimal(tb_str)
+            sp = Decimal(sp_str)
+            if sp > 0:
+                return tb < rl_dec * sp
+        except Exception:
+            pass
+    avg_str = _row_str(row, "Avg_Read_Len")
+    if not avg_str:
+        return False
+    try:
+        return Decimal(avg_str) < rl_dec
+    except Exception:
+        return False
 
 
 def _apply_metadata_step(
@@ -145,7 +343,8 @@ def _format_summary_markdown(
         f"- **Run Filters**: `public_only={cfg.filter.public_only}`, `min_avg_read_len={cfg.filter.min_avg_read_len}`, "
         f"`exclude_disease={cfg.filter.exclude_disease}`, `exclude_tumor={cfg.filter.exclude_tumor}`, "
         f"`exclude_bioprojects={len(cfg.filter.exclude_bioprojects)}`",
-        f"- **Completeness Rule**: `Complete Genome / Chromosome` PASS, or `scaffold-N90 >= {cfg.ref_select.min_n90:,}` PASS",
+        f"- **Completeness Rule**: `Complete Genome / Chromosome` PASS, or `scaffold-N90 >= {cfg.ref_select.min_n90:,}` PASS "
+        "(plus `PASS_PINNED` for pinned Atlas production species)",
         f"- **Depth Threshold**: `Depth >= {cfg.candidates.min_depth}`"
         + (
             f" (priority orders `{', '.join(cfg.candidates.priority_orders)}` >= `{cfg.candidates.priority_min_depth}`)"
@@ -166,13 +365,15 @@ def _format_summary_markdown(
             f"| {r.stage} | {r.step} | {r.unit} | {r.input_count:,} | {r.kept_count:,} | {r.dropped_count:,} | {r.note} |"
         )
 
+    n_pass = int((df_all["Ref_QC_Status"] == "PASS").sum()) if not df_all.empty else 0
+    n_pinned = int((df_all["Ref_QC_Status"] == "PASS_PINNED").sum()) if not df_all.empty else 0
     lines.extend(
         [
             "",
             "## 2. Reference QC & Final Candidate Overview",
             "",
-            f"- Total Stage 4 BioSamples evaluated: **{len(df_all):,}** ({df_all['TaxID'].nunique():,} TaxIDs)",
-            f"- Reference QC `PASS`: **{int((df_all['Ref_QC_Status'] == 'PASS').sum()):,}**",
+            f"- Total Stage 4 BioSamples evaluated: **{len(df_all):,}** ({df_all['TaxID'].nunique() if not df_all.empty else 0:,} TaxIDs)",
+            f"- Reference Qualified: **{n_pass + n_pinned:,}** (`PASS={n_pass:,}`, `PASS_PINNED={n_pinned:,}`)",
             f"- Excluded (`LOW_QUAL` + `NO_REF`): **{len(df_excl_ref):,}** (`05_excluded_lowqual_noref.tsv`)",
             f"- Excluded by BioSample metadata QC: **{len(df_excl_meta):,}** (`05_excluded_metadata.tsv`)",
             f"- **Final Candidates (`05_candidates`)**: **{len(df_cand):,}** BioSamples across **{df_cand['TaxID'].nunique() if not df_cand.empty else 0:,}** TaxIDs",
@@ -220,10 +421,12 @@ def _format_summary_markdown(
 
 
 def run_select_candidates(cfg: PipelineConfig, overwrite: bool = False) -> Path:
-    """Filter PASS+depth-qualified+metadata-QC candidates and write TSV, XLSX, Run list, and Markdown report."""
+    """Filter qualified+depth+metadata-QC candidates and write TSV, XLSX, Run list, and Markdown report."""
     out_dir = Path(cfg.paths.output_dir)
     in_tsv = out_dir / "04_biosample_with_ref.tsv"
     stage2_tsv = out_dir / "02_sra_runs_filtered.tsv"
+    if not in_tsv.exists():
+        raise FileNotFoundError(f"Missing Stage 4 output: {in_tsv}")
 
     cand_tsv = out_dir / "05_candidates.tsv"
     cand_xlsx = out_dir / "05_candidates.xlsx"
@@ -232,22 +435,23 @@ def run_select_candidates(cfg: PipelineConfig, overwrite: bool = False) -> Path:
     excl_meta_tsv = out_dir / "05_excluded_metadata.tsv"
     summary_md = out_dir / "pipeline_summary.md"
 
-    if cand_tsv.exists() and cand_xlsx.exists() and cand_runs_tsv.exists() and excl_meta_tsv.exists() and not overwrite:
-        logging.info("[Stage 5: select_candidates] Reusing existing %s", cand_tsv)
+    outputs = [cand_tsv, cand_xlsx, cand_runs_tsv, excl_ref_tsv, excl_meta_tsv, summary_md]
+    inputs = [in_tsv] + ([stage2_tsv] if stage2_tsv.exists() else [])
+    fp = config_fingerprint(cfg, ("paths", "filter", "candidates"))
+    if not overwrite and is_stage_fresh(out_dir, "select_candidates", fp, inputs, outputs):
+        logging.info("[Stage 5: select_candidates] Reusing existing verified %s", cand_tsv)
         return cand_tsv
-    if not in_tsv.exists():
-        raise FileNotFoundError(f"Missing Stage 4 output: {in_tsv}")
 
     tracker = FunnelTracker(out_dir)
     tracker.reset_stage("select_candidates")
 
     df = pd.read_csv(in_tsv, sep="\t", dtype=str, low_memory=False)
-    df["Depth_num"] = pd.to_numeric(df["Depth"], errors="coerce")
-    df["TaxID_num"] = pd.to_numeric(df["TaxID"], errors="coerce").fillna(0).astype(int)
+    df["Depth_num"] = pd.to_numeric(df["Depth"], errors="coerce") if "Depth" in df.columns else pd.Series(dtype=float)
 
-    # 1. Split PASS vs LOW_QUAL / NO_REF
-    df_excl_ref = df[df["Ref_QC_Status"] != "PASS"].drop(columns=["Depth_num", "TaxID_num"]).copy()
-    df_pass = df[df["Ref_QC_Status"] == "PASS"].copy()
+    # 1. Split PASS/PASS_PINNED vs LOW_QUAL / NO_REF
+    qual_statuses = {"PASS", "PASS_PINNED"}
+    df_excl_ref = df[~df["Ref_QC_Status"].isin(qual_statuses)].drop(columns=["Depth_num"], errors="ignore").copy()
+    df_pass = df[df["Ref_QC_Status"].isin(qual_statuses)].copy()
     tracker.add(
         "select_candidates",
         "require_ref_qc_pass",
@@ -258,14 +462,14 @@ def run_select_candidates(cfg: PipelineConfig, overwrite: bool = False) -> Path:
         note="dropped LOW_QUAL + NO_REF -> 05_excluded_lowqual_noref.tsv",
     )
 
-    # 2. Depth threshold filter
+    # 2. Exact unrounded Depth threshold filter
     priority_orders = {o.strip().lower() for o in cfg.candidates.priority_orders if o.strip()}
     if not df_pass.empty:
         req_depth = df_pass["Order"].fillna("").str.strip().str.lower().apply(
             lambda o: cfg.candidates.priority_min_depth if o in priority_orders else cfg.candidates.min_depth
         )
         df_pass["Required_Min_Depth"] = req_depth
-        keep_mask = df_pass["Depth_num"].notna() & (df_pass["Depth_num"] >= req_depth)
+        keep_mask = df_pass.apply(lambda r: _row_meets_depth(r, float(r["Required_Min_Depth"])), axis=1)
         df_cand = df_pass[keep_mask].copy()
     else:
         df_pass["Required_Min_Depth"] = pd.Series(dtype=float)
@@ -284,11 +488,11 @@ def run_select_candidates(cfg: PipelineConfig, overwrite: bool = False) -> Path:
     # 3. Deterministic BioSample-level metadata exclusions (archived to 05_excluded_metadata.tsv)
     excluded_frames: list[pd.DataFrame] = []
 
-    if cfg.candidates.min_avg_read_len > 0 and "Avg_Read_Len" in df_cand.columns and not df_cand.empty:
-        rl_num = pd.to_numeric(df_cand["Avg_Read_Len"], errors="coerce").fillna(0.0)
+    if cfg.candidates.min_avg_read_len > 0 and not df_cand.empty:
+        rl_drop = df_cand.apply(lambda r: _row_below_min_rl(r, float(cfg.candidates.min_avg_read_len)), axis=1)
         df_cand = _apply_metadata_step(
             df_cand,
-            rl_num < float(cfg.candidates.min_avg_read_len),
+            rl_drop,
             f"avg_read_len_lt_{int(cfg.candidates.min_avg_read_len)}",
             "min_avg_read_len",
             f"rl>={cfg.candidates.min_avg_read_len}",
@@ -303,7 +507,7 @@ def run_select_candidates(cfg: PipelineConfig, overwrite: bool = False) -> Path:
             len(df_cand),
             len(df_cand),
             dropped_count=0,
-            note="disabled" if cfg.candidates.min_avg_read_len <= 0 else "no_rows_or_col",
+            note="disabled" if cfg.candidates.min_avg_read_len <= 0 else "empty",
         )
 
     if cfg.candidates.exclude_biosample_disease and not df_cand.empty:
@@ -396,43 +600,101 @@ def run_select_candidates(cfg: PipelineConfig, overwrite: bool = False) -> Path:
         )
 
     # Sort candidates by Class, Order, ScientificName, Depth DESC
-    df_cand = (
-        df_cand.sort_values(
-            ["Class", "Order", "ScientificName", "Depth_num"],
-            ascending=[True, True, True, False],
-            na_position="last",
+    if not df_cand.empty:
+        df_cand = (
+            df_cand.sort_values(
+                ["Class", "Order", "ScientificName", "Depth_num"],
+                ascending=[True, True, True, False],
+                na_position="last",
+            )
+            .drop(columns=["Depth_num"], errors="ignore")
+            .reset_index(drop=True)
         )
-        .drop(columns=["Depth_num", "TaxID_num"])
-        .reset_index(drop=True)
-    )
+    else:
+        df_cand = df_cand.drop(columns=["Depth_num"], errors="ignore").reset_index(drop=True)
 
     if excluded_frames:
         df_excl_meta = (
             pd.concat(excluded_frames, ignore_index=True)
-            .drop(columns=["Depth_num", "TaxID_num"], errors="ignore")
+            .drop(columns=["Depth_num"], errors="ignore")
             .reset_index(drop=True)
         )
     else:
         df_excl_meta = pd.DataFrame(columns=list(df_cand.columns) + ["Exclusion_Reason"])
 
-    # Verification assertions
-    assert df_cand["BioSample"].is_unique, "Duplicate BioSample in final candidates"
-    assert set(df_cand["Ref_QC_Status"].unique()) <= {"PASS"}, "Non-PASS row leaked into candidates"
-    if cfg.filter.public_only and "Consent" in df_cand.columns and not df_cand.empty:
-        non_empty_consent = {c.strip().lower() for c in df_cand["Consent"].dropna() if str(c).strip()}
-        assert non_empty_consent <= {"public"}, f"Non-public Consent leaked into candidates: {non_empty_consent}"
+    # Strict explicit validations (do not rely on assert, which -O disables)
+    if not df_cand["BioSample"].is_unique:
+        raise ValueError("Duplicate BioSample in final candidates")
+    bad_status = set(df_cand["Ref_QC_Status"].unique()) - qual_statuses
+    if bad_status:
+        raise ValueError(f"Unqualified Ref_QC_Status leaked into candidates: {bad_status}")
+    if cfg.filter.public_only and not df_cand.empty:
+        if "Consent" not in df_cand.columns:
+            raise ValueError("filter.public_only=True requires 'Consent' column in 04_biosample_with_ref.tsv")
+        cons_vals = df_cand["Consent"].fillna("").astype(str).str.strip().str.lower()
+        if (cons_vals != "public").any():
+            raise ValueError(f"Non-public or empty Consent leaked into candidates: {set(cons_vals.unique())}")
+
     excluded_bs = load_exclude_biosamples(cfg.paths.exclude_biosamples_file)
     overlap = set(df_cand["BioSample"]) & excluded_bs
-    assert not overlap, f"Excluded BioSamples leaked into candidates: {sorted(overlap)[:5]}"
+    if overlap:
+        raise ValueError(f"Excluded BioSamples leaked into candidates: {sorted(overlap)[:5]}")
 
-    # Extract corresponding Stage 2 Runs for final candidates
+    # Extract exact counted Stage 2 Runs for final candidates and verify RunCount / Bases / Spots
     cand_bs = set(df_cand["BioSample"])
-    if stage2_tsv.exists() and cand_bs:
+    if stage2_tsv.exists():
         runs_df = pd.read_csv(stage2_tsv, sep="\t", dtype=str, low_memory=False)
-        cand_runs_df = runs_df[runs_df["BioSample"].isin(cand_bs)].reset_index(drop=True)
+        if cand_bs:
+            if "Runs" in df_cand.columns:
+                counted_runs_set = {
+                    rid.strip()
+                    for rstr in df_cand["Runs"].dropna()
+                    for rid in str(rstr).split(",")
+                    if rid.strip()
+                }
+                cand_runs_df = runs_df[
+                    runs_df["BioSample"].isin(cand_bs) & runs_df["Run"].isin(counted_runs_set)
+                ].reset_index(drop=True)
+            else:
+                cand_runs_df = runs_df[runs_df["BioSample"].isin(cand_bs)].reset_index(drop=True)
+        else:
+            cand_runs_df = runs_df.iloc[0:0].copy()
     else:
         cand_runs_df = pd.DataFrame(columns=["Run", "BioSample"])
-    assert set(cand_runs_df["BioSample"].dropna()) == cand_bs, "Run BioSample set mismatch with candidates"
+
+    if set(cand_runs_df["BioSample"].dropna()) != cand_bs:
+        raise ValueError("Run BioSample set mismatch with final candidates")
+
+    if not df_cand.empty and "Runs" in df_cand.columns:
+        runs_by_bs = {
+            bs: set(grp["Run"].astype(str).str.strip())
+            for bs, grp in cand_runs_df.groupby("BioSample")
+        }
+        bases_by_bs = (
+            cand_runs_df.assign(_b=pd.to_numeric(cand_runs_df["bases"], errors="coerce").fillna(0).astype("int64"))
+            .groupby("BioSample")["_b"]
+            .sum()
+            .to_dict()
+            if "bases" in cand_runs_df.columns
+            else {}
+        )
+        for row in df_cand.itertuples(index=False):
+            bs = str(row.BioSample).strip()
+            expected_runs = {x.strip() for x in str(row.Runs).split(",") if x.strip()}
+            got_runs = runs_by_bs.get(bs, set())
+            if got_runs != expected_runs:
+                raise ValueError(f"Run set mismatch for BioSample {bs}: expected {sorted(expected_runs)}, got {sorted(got_runs)}")
+            if hasattr(row, "RunCount") and int(row.RunCount) != len(got_runs):
+                raise ValueError(f"RunCount mismatch for {bs}: {row.RunCount} vs {len(got_runs)}")
+            if bases_by_bs and hasattr(row, "Total_Bases") and int(row.Total_Bases) != int(bases_by_bs.get(bs, 0)):
+                raise ValueError(
+                    f"Total_Bases mismatch for {bs}: {row.Total_Bases} vs {bases_by_bs.get(bs, 0)}"
+                )
+
+    if cfg.filter.public_only and "Consent" in cand_runs_df.columns and not cand_runs_df.empty:
+        bad_run_cons = cand_runs_df["Consent"].fillna("").astype(str).str.strip().str.lower() != "public"
+        if bad_run_cons.any():
+            raise ValueError("Non-public Consent found in 05_candidates_runs.tsv")
 
     tracker.save()
     atomic_write_tsv(df_excl_ref, excl_ref_tsv)
@@ -440,7 +702,6 @@ def run_select_candidates(cfg: PipelineConfig, overwrite: bool = False) -> Path:
     atomic_write_tsv(df_cand, cand_tsv)
     atomic_write_tsv(cand_runs_df, cand_runs_tsv)
 
-    # Excel workbook with Candidates + Summary Funnel + Excluded tables
     funnel_df = pd.DataFrame([vars(r) for r in tracker.records])
     atomic_write_xlsx(
         {
@@ -454,6 +715,7 @@ def run_select_candidates(cfg: PipelineConfig, overwrite: bool = False) -> Path:
 
     md_text = _format_summary_markdown(cfg, tracker, df, df_cand, df_excl_ref, df_excl_meta)
     summary_md.write_text(md_text, encoding="utf-8")
+    write_stage_manifest(out_dir, "select_candidates", fp, inputs, outputs)
 
     logging.info(
         "[Stage 5: select_candidates] Saved %s (%d BioSamples, %d Runs; excluded_meta=%d) and %s",

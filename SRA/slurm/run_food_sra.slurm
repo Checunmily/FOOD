@@ -8,12 +8,14 @@
 
 set -euo pipefail
 
-# Activate conda environment (reuse existing findme-sra or ont_datafetch)
+# Activate conda environment (defaults to environment.yml env name: ont_datafetch)
 source ~/.bashrc
-conda activate findme-sra
+conda activate "${FOOD_CONDA_ENV:-ont_datafetch}"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CONFIG_PATH="${1:-${SCRIPT_DIR}/config/atlas_expansion_261209.yaml}"
+SRA_DIR="${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+mkdir -p "${SRA_DIR}/logs"
+
+CONFIG_PATH="${1:-${SRA_DIR}/config/default.yaml}"
 STAGE="${2:-all}"
 
-python3 "${SCRIPT_DIR}/run_food_sra.py" --config "${CONFIG_PATH}" --stage "${STAGE}"
+python3 "${SRA_DIR}/run_food_sra.py" --config "${CONFIG_PATH}" --stage "${STAGE}"

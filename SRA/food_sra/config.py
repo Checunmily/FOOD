@@ -1,8 +1,11 @@
-"""YAML configuration loading and validation for the FOOD SRA pipeline."""
+"""YAML configuration loading, validation, and deterministic fingerprinting."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 import os
@@ -71,6 +74,7 @@ class AggregateConfig:
     max_retries: int = 4
     timeout_sec: int = 30
     use_cache: bool = True
+    dedup_identical_runs: bool = True
 
 
 @dataclass
@@ -85,6 +89,7 @@ class RefSelectConfig:
     reuse_existing: bool = True
     allow_congener_fallback: bool = True
     verify_reuse_via_ftp_if_missing: bool = True
+    allow_custom_pinned_refs: bool = False
 
 
 DEFAULT_INBRED_STRAIN_PATTERNS: list[str] = [
@@ -101,8 +106,6 @@ DEFAULT_INBRED_STRAIN_PATTERNS: list[str] = [
     r"\bNSG\b",
     r"\bA/J\b",
     r"\bE14Tg2a\b",
-    r"\bWistar\b",
-    r"\bSprague[\s-]?Dawley\b",
     r"\bF344\b",
     r"\bFischer\s*344\b",
 ]
@@ -132,13 +135,78 @@ class PipelineConfig:
     config_path: str | None = None
 
 
+_VALID_TOP_SECTIONS = {"paths", "fetch", "filter", "aggregate", "ref_select", "candidates"}
+
+
 def _build_section(cls, raw: dict[str, Any] | None):
     raw = raw or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected mapping for config section {cls.__name__}, got {type(raw).__name__}")
     valid = {f for f in cls.__dataclass_fields__}
     unknown = set(raw.keys()) - valid
     if unknown:
         raise ValueError(f"Unknown keys in {cls.__name__}: {sorted(unknown)}")
     return cls(**raw)
+
+
+def _parse_cfg_date(val: str) -> datetime:
+    s = str(val).strip().replace("-", "/")
+    return datetime.strptime(s, "%Y/%m/%d")
+
+
+def validate_config(cfg: PipelineConfig) -> None:
+    """Validate configuration domains, types, bounds, and date ranges."""
+    if cfg.fetch.mode not in {"incremental_merge", "full_chunked", "local_only"}:
+        raise ValueError(f"Unsupported fetch.mode: {cfg.fetch.mode}")
+    if cfg.fetch.mode != "local_only":
+        s_dt = _parse_cfg_date(cfg.fetch.start_date)
+        e_dt = _parse_cfg_date(cfg.fetch.end_date)
+        if s_dt > e_dt:
+            raise ValueError(f"fetch.start_date ({cfg.fetch.start_date}) > fetch.end_date ({cfg.fetch.end_date})")
+
+    non_neg = [
+        ("filter.min_bases", cfg.filter.min_bases),
+        ("filter.min_avg_read_len", cfg.filter.min_avg_read_len),
+        ("aggregate.rate_limit_sec", cfg.aggregate.rate_limit_sec),
+        ("ref_select.min_genome_size", cfg.ref_select.min_genome_size),
+        ("ref_select.min_n90", cfg.ref_select.min_n90),
+        ("candidates.min_depth", cfg.candidates.min_depth),
+        ("candidates.priority_min_depth", cfg.candidates.priority_min_depth),
+        ("candidates.min_avg_read_len", cfg.candidates.min_avg_read_len),
+    ]
+    for name, val in non_neg:
+        if float(val) < 0:
+            raise ValueError(f"{name} must be >= 0, got {val}")
+
+    pos_int = [
+        ("fetch.chunk_days", cfg.fetch.chunk_days),
+        ("fetch.retries", cfg.fetch.retries),
+        ("fetch.timeout_sec", cfg.fetch.timeout_sec),
+        ("fetch.max_records_per_chunk", cfg.fetch.max_records_per_chunk),
+        ("fetch.epost_batch_size", cfg.fetch.epost_batch_size),
+        ("aggregate.batch_size", cfg.aggregate.batch_size),
+        ("aggregate.max_retries", cfg.aggregate.max_retries),
+        ("aggregate.timeout_sec", cfg.aggregate.timeout_sec),
+        ("ref_select.max_ftp_candidates_per_taxid", cfg.ref_select.max_ftp_candidates_per_taxid),
+        ("ref_select.max_ftp_candidates_per_genus", cfg.ref_select.max_ftp_candidates_per_genus),
+        ("ref_select.ftp_workers", cfg.ref_select.ftp_workers),
+        ("ref_select.ftp_timeout_sec", cfg.ref_select.ftp_timeout_sec),
+    ]
+    for name, val in pos_int:
+        if int(val) < 1:
+            raise ValueError(f"{name} must be >= 1, got {val}")
+
+
+def config_fingerprint(cfg: PipelineConfig, sections: tuple[str, ...] | None = None) -> str:
+    """Deterministic SHA-256 hex digest for the resolved config sections."""
+    full = asdict(cfg)
+    full.pop("config_path", None)
+    if sections is not None:
+        payload = {k: full[k] for k in sections if k in full}
+    else:
+        payload = full
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 def load_config(config_path: str | Path) -> PipelineConfig:
@@ -149,6 +217,12 @@ def load_config(config_path: str | Path) -> PipelineConfig:
 
     with open(cfg_file, "r", encoding="utf-8") as fh:
         raw = yaml.safe_load(fh) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Top-level YAML must be a mapping in {cfg_file}")
+
+    unknown_top = set(raw.keys()) - _VALID_TOP_SECTIONS
+    if unknown_top:
+        raise ValueError(f"Unknown top-level YAML sections in {cfg_file}: {sorted(unknown_top)}")
 
     base_dir = cfg_file.parent
     paths_raw = dict(raw.get("paths") or {})
@@ -178,7 +252,5 @@ def load_config(config_path: str | Path) -> PipelineConfig:
         candidates=_build_section(CandidateConfig, raw.get("candidates")),
         config_path=str(cfg_file),
     )
-
-    if cfg.fetch.mode not in {"incremental_merge", "full_chunked", "local_only"}:
-        raise ValueError(f"Unsupported fetch.mode: {cfg.fetch.mode}")
+    validate_config(cfg)
     return cfg

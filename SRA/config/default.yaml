@@ -85,6 +85,7 @@ aggregate:
   max_retries: 4
   timeout_sec: 30
   use_cache: true
+  dedup_identical_runs: true
 
 ref_select:
   min_genome_size: 1000000
@@ -97,6 +98,7 @@ ref_select:
   reuse_existing: true
   allow_congener_fallback: true
   verify_reuse_via_ftp_if_missing: true
+  allow_custom_pinned_refs: false
 
 candidates:
   min_depth: 20.0
@@ -121,7 +123,5 @@ candidates:
     - '\bNSG\b'
     - '\bA/J\b'
     - '\bE14Tg2a\b'
-    - '\bWistar\b'
-    - '\bSprague[\s-]?Dawley\b'
     - '\bF344\b'
     - '\bFischer\s*344\b'

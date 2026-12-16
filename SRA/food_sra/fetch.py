@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 from datetime import date, datetime, timedelta
+import io
 import logging
 import os
 from pathlib import Path
@@ -13,8 +15,15 @@ import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
 
-from .config import PipelineConfig
-from .io_utils import FunnelTracker, atomic_write_tsv, is_missing, load_exclude_biosamples
+from .config import PipelineConfig, config_fingerprint
+from .io_utils import (
+    FunnelTracker,
+    atomic_write_tsv,
+    is_missing,
+    is_stage_fresh,
+    load_exclude_biosamples,
+    write_stage_manifest,
+)
 
 ESEARCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
 EPOST_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/epost.fcgi"
@@ -23,7 +32,7 @@ SRA_DB_BE_URL = "https://trace.ncbi.nlm.nih.gov/Traces/sra-db-be/sra-db-be.cgi"
 EMPTY_RUNINFO_HEADER = (
     "Run,ReleaseDate,LoadDate,spots,bases,avgLength,size_MB,"
     "LibraryStrategy,LibrarySelection,LibrarySource,Platform,Model,"
-    "SRAStudy,BioProject,BioSample,TaxID,ScientificName\n"
+    "SRAStudy,BioProject,BioSample,TaxID,ScientificName,Consent\n"
 )
 
 
@@ -36,6 +45,8 @@ def build_pdat_chunks(start_date: str, end_date: str, chunk_days: int) -> list[t
     """Split a PDAT range into bounded chunks, capping upper chunk generation near today."""
     s_dt = _parse_date(start_date)
     raw_e_dt = _parse_date(end_date)
+    if s_dt > raw_e_dt:
+        raise ValueError(f"start_date ({start_date}) cannot be after end_date ({end_date})")
     today_plus = date.today() + timedelta(days=1)
     effective_end = min(raw_e_dt, today_plus)
     if effective_end < s_dt:
@@ -66,7 +77,7 @@ def read_runinfo_file(path: str | Path) -> pd.DataFrame:
     if "Run" not in df.columns:
         raise ValueError(f"Expected 'Run' column in {p}, got {list(df.columns)[:10]}")
     df = df[df["Run"].notna() & (df["Run"].astype(str).str.strip() != "Run")].copy()
-    for col in ("Run", "BioSample", "Platform", "LoadDate", "ReleaseDate", "BioProject", "Model"):
+    for col in ("Run", "BioSample", "Platform", "LoadDate", "ReleaseDate", "BioProject", "Model", "Consent"):
         if col in df.columns:
             df[col] = df[col].fillna("").astype(str).str.strip()
     return df
@@ -86,6 +97,28 @@ def _new_session() -> requests.Session:
     sess.mount("https://", _NcbiSSLAdapter())
     sess.headers.update({"User-Agent": "FOOD-SRA-Pipeline/2.0", "Connection": "close"})
     return sess
+
+
+def _parse_csv_runinfo_rows(text: str) -> tuple[list[str], list[list[str]]]:
+    """Parse sra-db-be RunInfo CSV via csv.reader, returning (header, data_rows)."""
+    reader = csv.reader(io.StringIO(text))
+    header: list[str] | None = None
+    data_rows: list[list[str]] = []
+    for row in reader:
+        if not row or not any(cell.strip() for cell in row):
+            continue
+        if row[0].strip() == "Run":
+            if header is None:
+                header = row
+            continue
+        if header is None:
+            raise RuntimeError(f"RunInfo CSV missing header row: {row[:5]!r}")
+        if len(row) != len(header):
+            raise RuntimeError(f"Malformed RunInfo CSV row (expected {len(header)} cols, got {len(row)}): {row[:5]!r}")
+        data_rows.append(row)
+    if header is None:
+        raise RuntimeError("Empty RunInfo CSV payload")
+    return header, data_rows
 
 
 def _esearch_sra(
@@ -119,7 +152,15 @@ def _esearch_sra(
                 if resp.status_code == 429 or resp.status_code >= 500:
                     raise RuntimeError(f"HTTP {resp.status_code}")
                 resp.raise_for_status()
-                return resp.json().get("esearchresult", {})
+                payload = resp.json()
+                if payload.get("error"):
+                    raise RuntimeError(f"NCBI esearch API error: {payload.get('error')}")
+                esr = payload.get("esearchresult")
+                if not isinstance(esr, dict):
+                    raise RuntimeError(f"Missing esearchresult in payload: {list(payload.keys())}")
+                if esr.get("ERROR") or esr.get("error"):
+                    raise RuntimeError(f"NCBI esearchresult error: {esr.get('ERROR') or esr.get('error')}")
+                return esr
         except Exception as exc:
             last_err = str(exc)
             logging.warning("esearch failed for %s..%s (attempt %d/%d): %s", start_str, end_str, attempt, retries, last_err)
@@ -168,6 +209,9 @@ def _epost_uids(uids: list[str], cfg: PipelineConfig, api_key: str | None = None
                     raise RuntimeError(f"HTTP {resp.status_code}")
                 resp.raise_for_status()
                 root = ET.fromstring(resp.text)
+                err_el = root.find(".//ERROR")
+                if err_el is not None and (err_el.text or "").strip():
+                    raise RuntimeError(f"NCBI epost XML error: {err_el.text.strip()}")
                 webenv = (root.findtext("WebEnv") or "").strip()
                 query_key = (root.findtext("QueryKey") or "").strip()
                 if not webenv or not query_key:
@@ -181,6 +225,16 @@ def _epost_uids(uids: list[str], cfg: PipelineConfig, api_key: str | None = None
     raise RuntimeError(f"Failed epost for {len(uids)} UIDs: {last_err}")
 
 
+def _write_csv_rows_atomically(header: list[str], rows: list[list[str]], out_csv: Path) -> None:
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_csv.with_suffix(".csv.tmp")
+    with open(tmp, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(header)
+        writer.writerows(rows)
+    tmp.replace(out_csv)
+
+
 def _fetch_leaf_epost_uids(
     query: str,
     start_str: str,
@@ -192,34 +246,46 @@ def _fetch_leaf_epost_uids(
 ) -> Path:
     """Fallback when even a 1-day window exceeds max_records_per_chunk: page UIDs and epost in safe batches."""
     uids: list[str] = []
+    seen_uids: set[str] = set()
     page_size = 5000
     for retstart in range(0, total_count, page_size):
         esr = _esearch_sra(query, start_str, end_str, cfg, api_key=api_key, retmax=page_size, retstart=retstart)
-        uids.extend(str(u) for u in esr.get("idlist", []))
+        page_ids = [str(u).strip() for u in esr.get("idlist", []) if str(u).strip()]
+        if not page_ids:
+            raise RuntimeError(
+                f"Short UID page at retstart={retstart} for {start_str}..{end_str} (expected {total_count})"
+            )
+        for u in page_ids:
+            if u not in seen_uids:
+                seen_uids.add(u)
+                uids.append(u)
         time.sleep(0.35)
+
+    if len(uids) < total_count:
+        raise RuntimeError(
+            f"UID pagination incomplete for {start_str}..{end_str}: fetched {len(uids)} unique UIDs < count {total_count}"
+        )
 
     logging.info("Single-day/leaf epost fallback for %s..%s: %d UIDs", start_str, end_str, len(uids))
     batch_sz = max(100, min(int(cfg.fetch.epost_batch_size), 4000))
-    header_line: str | None = None
-    body_lines: list[str] = []
+    header_cols: list[str] | None = None
+    all_rows: list[list[str]] = []
     for i in range(0, len(uids), batch_sz):
         batch = uids[i : i + batch_sz]
         webenv, qkey = _epost_uids(batch, cfg, api_key=api_key)
         text = _download_runinfo_webenv(webenv, qkey, cfg)
-        lines = [ln for ln in text.splitlines() if ln.strip()]
-        if lines:
-            if header_line is None:
-                header_line = lines[0]
-            body_lines.extend(ln for ln in lines[1:] if not ln.startswith("Run,"))
+        hdr, data_rows = _parse_csv_runinfo_rows(text)
+        if not data_rows:
+            raise RuntimeError(f"Empty RunInfo data returned for epost batch {i // batch_sz + 1} ({len(batch)} UIDs)")
+        if header_cols is None:
+            header_cols = hdr
+        all_rows.extend(data_rows)
         time.sleep(0.35)
 
-    out_csv.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_csv.with_suffix(".csv.tmp")
-    if header_line is None:
-        tmp.write_text(EMPTY_RUNINFO_HEADER, encoding="utf-8")
+    if header_cols is None:
+        _write_csv_atomically(EMPTY_RUNINFO_HEADER, out_csv)
     else:
-        tmp.write_text("\n".join([header_line, *body_lines]) + "\n", encoding="utf-8")
-    tmp.replace(out_csv)
+        _write_csv_rows_atomically(header_cols, all_rows, out_csv)
     return out_csv
 
 
@@ -247,7 +313,9 @@ def _fetch_pdat_range_recursive(
         return [out_csv]
 
     esr = _esearch_sra(query, start_str, end_str, cfg, api_key=api_key, retmax=0, retstart=0)
-    count = int(esr.get("count") or 0)
+    if "count" not in esr or esr.get("count") is None:
+        raise RuntimeError(f"NCBI esearch missing 'count' for {start_str}..{end_str}: {esr}")
+    count = int(esr["count"])
 
     if count == 0:
         logging.info("PDAT %s..%s: 0 records", start_str, end_str)
@@ -288,9 +356,11 @@ def _fetch_pdat_range_recursive(
         raise RuntimeError(f"Missing WebEnv/QueryKey for {start_str}..{end_str}: {esr}")
     logging.info("PDAT %s..%s matched %d records (<= %d); downloading via sra-db-be...", start_str, end_str, count, max_rec)
     text = _download_runinfo_webenv(str(webenv), str(query_key), cfg)
-    _write_csv_atomically(text, out_csv)
-    n_lines = max(0, text.count("\n"))
-    logging.info("  saved %s (%d data lines)", fname, n_lines)
+    hdr, data_rows = _parse_csv_runinfo_rows(text)
+    if not data_rows:
+        raise RuntimeError(f"Empty RunInfo data for {start_str}..{end_str} despite count={count}")
+    _write_csv_rows_atomically(hdr, data_rows, out_csv)
+    logging.info("  saved %s (%d data rows)", fname, len(data_rows))
     return [out_csv]
 
 
@@ -305,8 +375,13 @@ def run_fetch(cfg: PipelineConfig, overwrite: bool = False) -> Path:
     """Fetch, merge, deduplicate, and subtract excluded BioSamples."""
     out_dir = Path(cfg.paths.output_dir)
     out_tsv = out_dir / "01_sra_runinfo_merged.tsv"
-    if out_tsv.exists() and not overwrite:
-        logging.info("[Stage 1: fetch] Reusing existing %s", out_tsv)
+    fp = config_fingerprint(cfg, ("paths", "fetch"))
+    in_files: list[Path] = [Path(p) for p in cfg.fetch.historical_runinfo_files]
+    if cfg.paths.exclude_biosamples_file:
+        in_files.append(Path(cfg.paths.exclude_biosamples_file))
+
+    if not overwrite and is_stage_fresh(out_dir, "fetch", fp, in_files, [out_tsv]):
+        logging.info("[Stage 1: fetch] Reusing existing verified %s", out_tsv)
         return out_tsv
 
     tracker = FunnelTracker(out_dir)
@@ -314,10 +389,13 @@ def run_fetch(cfg: PipelineConfig, overwrite: bool = False) -> Path:
 
     frames: list[pd.DataFrame] = []
     notes: list[str] = []
+    src_order = 0
 
     if cfg.fetch.mode in {"incremental_merge", "local_only"}:
         for hist_path in cfg.fetch.historical_runinfo_files:
             df_h = read_runinfo_file(hist_path)
+            df_h["_src_order"] = src_order
+            src_order += 1
             logging.info("Loaded historical RunInfo %s: %d runs", hist_path, len(df_h))
             frames.append(df_h)
             notes.append(f"hist:{Path(hist_path).name}={len(df_h)}")
@@ -334,6 +412,8 @@ def run_fetch(cfg: PipelineConfig, overwrite: bool = False) -> Path:
         fetched_total = 0
         for lf in leaf_files:
             df_c = read_runinfo_file(lf)
+            df_c["_src_order"] = src_order
+            src_order += 1
             frames.append(df_c)
             fetched_total += len(df_c)
         notes.append(f"fetched_leaf_chunks={len(leaf_files)}; fetched_runs={fetched_total}")
@@ -346,43 +426,43 @@ def run_fetch(cfg: PipelineConfig, overwrite: bool = False) -> Path:
     n_raw_bs = _unique_bs_count(raw_df)
     logging.info("[Stage 1: fetch] Concatenated raw rows: %d (%d BioSamples)", n_raw_runs, n_raw_bs)
 
-    # 1. Enforce OXFORD_NANOPORE & valid Run/BioSample
-    df_ont = raw_df[
-        (raw_df["Platform"] == "OXFORD_NANOPORE")
-        & (~raw_df["Run"].map(is_missing))
-        & (~raw_df["BioSample"].map(is_missing))
-    ].copy()
-    tracker.add(
-        "fetch",
-        "platform_ont_and_valid_ids",
-        "runs",
-        n_raw_runs,
-        len(df_ont),
-        note="; ".join(notes),
-    )
-
-    # 2. Deduplicate by Run keeping latest LoadDate / ReleaseDate
-    in_runs = len(df_ont)
-    in_bs = _unique_bs_count(df_ont)
-    df_ont["_sort_load"] = df_ont.get("LoadDate", pd.Series("", index=df_ont.index)).fillna("")
-    df_ont["_sort_rel"] = df_ont.get("ReleaseDate", pd.Series("", index=df_ont.index)).fillna("")
+    # 1. Deduplicate by Run FIRST using parsed LoadDate / ReleaseDate + source priority
+    # (prevents stale historical ONT rows from resurrecting when newer snapshot changed Platform/BioSample)
+    raw_df["_dt_load"] = pd.to_datetime(raw_df.get("LoadDate", pd.Series("", index=raw_df.index)), errors="coerce", utc=True)
+    raw_df["_dt_rel"] = pd.to_datetime(raw_df.get("ReleaseDate", pd.Series("", index=raw_df.index)), errors="coerce", utc=True)
+    raw_df["_row_seq"] = range(len(raw_df))
     df_dedup = (
-        df_ont.sort_values(["Run", "_sort_load", "_sort_rel"], ascending=[True, True, True])
+        raw_df.sort_values(
+            ["Run", "_dt_load", "_dt_rel", "_src_order", "_row_seq"],
+            ascending=[True, True, True, True, True],
+            na_position="first",
+        )
         .drop_duplicates(subset=["Run"], keep="last")
-        .drop(columns=["_sort_load", "_sort_rel"])
+        .drop(columns=["_dt_load", "_dt_rel", "_src_order", "_row_seq"])
         .reset_index(drop=True)
     )
-    tracker.add("fetch", "dedup_by_run", "runs", in_runs, len(df_dedup))
-    tracker.add("fetch", "dedup_by_run", "biosamples", in_bs, _unique_bs_count(df_dedup))
+    tracker.add("fetch", "dedup_by_run", "runs", n_raw_runs, len(df_dedup), note="; ".join(notes))
+    tracker.add("fetch", "dedup_by_run", "biosamples", n_raw_bs, _unique_bs_count(df_dedup), note="; ".join(notes))
+
+    # 2. Enforce OXFORD_NANOPORE & valid Run/BioSample
+    in_runs = len(df_dedup)
+    in_bs = _unique_bs_count(df_dedup)
+    df_ont = df_dedup[
+        (df_dedup["Platform"] == "OXFORD_NANOPORE")
+        & (~df_dedup["Run"].map(is_missing))
+        & (~df_dedup["BioSample"].map(is_missing))
+    ].copy()
+    tracker.add("fetch", "platform_ont_and_valid_ids", "runs", in_runs, len(df_ont))
+    tracker.add("fetch", "platform_ont_and_valid_ids", "biosamples", in_bs, _unique_bs_count(df_ont))
 
     # 3. Subtract excluded in-house BioSamples
     excluded_bs = load_exclude_biosamples(cfg.paths.exclude_biosamples_file)
-    in_runs = len(df_dedup)
-    in_bs = _unique_bs_count(df_dedup)
+    in_runs = len(df_ont)
+    in_bs = _unique_bs_count(df_ont)
     if excluded_bs:
-        df_out = df_dedup[~df_dedup["BioSample"].isin(excluded_bs)].reset_index(drop=True)
+        df_out = df_ont[~df_ont["BioSample"].isin(excluded_bs)].reset_index(drop=True)
     else:
-        df_out = df_dedup
+        df_out = df_ont.reset_index(drop=True)
     tracker.add(
         "fetch",
         "exclude_existing_biosamples",
@@ -402,6 +482,7 @@ def run_fetch(cfg: PipelineConfig, overwrite: bool = False) -> Path:
 
     atomic_write_tsv(df_out, out_tsv)
     tracker.save()
+    write_stage_manifest(out_dir, "fetch", fp, in_files, [out_tsv])
     logging.info(
         "[Stage 1: fetch] Saved %s (%d runs, %d BioSamples)",
         out_tsv,
